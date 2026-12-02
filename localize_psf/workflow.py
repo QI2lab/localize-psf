@@ -1048,13 +1048,17 @@ def read_localizations(
     """Read saved batch fits and geometry without loading images or running CUDA.
 
     ``path`` is a batch output directory or localization Parquet file. Optional
-    zero-based T/C selectors are pushed down to the Parquet reader. Return all
-    accepted records, including nonconverged fits, and their saved metadata.
+    zero-based T/C selectors filter freshly decoded Parquet batches before
+    conversion. Return all accepted records, including nonconverged fits, and
+    their saved metadata.
     The dataframe uses the existing Trackpy convention: ``frame``/``channel``
     indices, ``x/y/z`` in full-image pixels, ``xum/yum/zum`` in micrometers,
     amplitude ``signal`` in original counts, widths/errors in pixels, and
     ``success``/``covariance_valid`` flags. Empty selections retain the columns.
     """
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     source = Path(path).expanduser()
@@ -1074,17 +1078,30 @@ def read_localizations(
             }
         )
     )
-    filters = [
-        (name, "=", value)
+    selectors = [
+        (name, value)
         for name, value in (("candidate_timepoints", timepoint), ("candidate_channels", channel))
         if value is not None
     ]
-    table = pq.read_table(
-        source,
-        columns=[name for name in _TRACKPY_SOURCE_COLUMNS if name in schema.names],
-        filters=filters or None,
+    frames = []
+    # Dataset reads can slice nested fixed-size lists at nonzero offsets, which
+    # crashes Arrow's filtering kernels. Decode independent bounded batches so
+    # T/C selectors and saved acceptance masks operate on offset-zero arrays.
+    with pq.ParquetFile(source) as stored:
+        for batch in stored.iter_batches(
+            batch_size=65_536,
+            columns=[name for name in _TRACKPY_SOURCE_COLUMNS if name in schema.names],
+        ):
+            table = pa.Table.from_batches([batch])
+            for name, value in selectors:
+                table = table.filter(pc.equal(table[name], value))
+            frames.append(to_trackpy_dataframe(table, converged_only=False))
+    features = (
+        pd.concat(frames, ignore_index=True)
+        if frames
+        else to_trackpy_dataframe(schema.empty_table(), converged_only=False)
     )
-    return to_trackpy_dataframe(table, converged_only=False), metadata
+    return features, metadata
 
 
 def save_trackpy(localizations_path: str | PathLike) -> Path:
