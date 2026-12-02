@@ -418,6 +418,41 @@
       "title": "Batch Axes",
       "type": "boolean"
     },
+    "crop_zyx_px": {
+      "anyOf": [
+        {
+          "maxItems": 6,
+          "minItems": 6,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Spatial batch crop in source pixels: [z_start, z_stop, y_start, y_stop, x_start, x_stop], with exclusive stops. Applied to every selected timepoint/channel before detection and fitting. Null processes the full spatial image; saved positions retain source coordinates.",
+      "title": "Crop Zyx Px"
+    },
     "timepoint": {
       "default": 0,
       "minimum": 0,

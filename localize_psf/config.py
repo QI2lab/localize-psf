@@ -134,6 +134,10 @@ class LocalizationConfig(BaseModel):
     refractive_index: Positive = 1.4
     relative_sigma_range: tuple[Positive, Positive] = (0.5, 2)
     batch_axes: bool = True
+    crop_zyx_px: tuple[int, int, int, int, int, int] | None = Field(
+        default=None,
+        description="Spatial batch crop in source pixels: [z_start, z_stop, y_start, y_stop, x_start, x_stop], with exclusive stops. Applied to every selected timepoint/channel before detection and fitting. Null processes the full spatial image; saved positions retain source coordinates.",
+    )
     timepoint: int = Field(default=0, ge=0)
     channel: int = Field(default=0, ge=0)
     preview: PreviewSettings = Field(default_factory=PreviewSettings)
@@ -149,6 +153,16 @@ class LocalizationConfig(BaseModel):
         }
     )
     provenance: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("crop_zyx_px")
+    @classmethod
+    def validate_batch_crop(
+        cls, value: tuple[int, int, int, int, int, int] | None
+    ) -> tuple[int, int, int, int, int, int] | None:
+        """Reuse the preview's nonnegative, half-open ZYX bounds contract."""
+        if value is not None:
+            PreviewSettings(crop_zyx_px=value)
+        return value
 
     @field_validator("schema_version", mode="before")
     @classmethod

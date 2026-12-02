@@ -135,6 +135,13 @@ defaults to ZYX for 3D and TCZYX for 5D. Set `axes="tzyx"` or `axes="czyx"` for
 provide a `timepoint` and/or `channel` for every corresponding input axis,
 including singleton axes.
 
+Set top-level `crop_zyx_px` to `[z_start, z_stop, y_start, y_stop, x_start, x_stop]`
+to restrict all selected volumes before detection and fitting. Stops are exclusive
+source-pixel indices. Null uses the full spatial image. Saved pixel coordinates,
+physical positions and ROI bounds retain the full-source reference frame.
+The crop participates in checkpoint identity, so changing it requires a new
+output directory. The nested `preview` selection remains interactive state.
+
 U-FISH infers all selected volumes before fitting starts, using its own inference
 defaults. The detector and unused PyTorch CUDA cache are released before fitting.
 ROIs from multiple timepoints and channels are packed into each fitting batch

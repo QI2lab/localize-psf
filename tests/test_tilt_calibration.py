@@ -126,6 +126,33 @@ def test_tilted_preview_batch_export_and_reader_share_the_calibration(
     assert analysis["volume_results"][0, 0]["average_psf"].shape == (11, 21, 21)
 
 
+@pytest.mark.integration
+@pytest.mark.gpu
+@pytest.mark.example
+def test_tilted_batch_crop_retains_source_coordinates(localization, tilted_scene, tmp_path):
+    image, _, _, config, _ = tilted_scene
+    crop = (3, 28, 5, 75, 6, 74)
+    image = image.copy()
+    outside = np.ones(image.shape, bool)
+    outside[3:28, 5:75, 6:74] = False
+    image[outside] = np.nan
+    config = config.model_copy(update={"crop_zyx_px": crop})
+    result = localization.localize_ufish_prior(image, config)
+    assert result["metadata"]["psf_tilt_yz_rad"] is not None
+    assert len(result["candidate_centroids_zyx_px"]) >= 3
+    np.testing.assert_array_equal(result["metadata"]["origin_zyx_um"], config.origin_zyx_um)
+    localization.save_localizations(result, tmp_path)
+    rows, metadata = localization.read_localizations(tmp_path)
+    assert metadata["crop_zyx_px"] == list(crop)
+    pixels = rows[["z", "y", "x"]].to_numpy()
+    assert np.all(pixels >= np.asarray(crop[::2]) - 1e-4)
+    assert np.all(pixels < np.asarray(crop[1::2]) + 1e-4)
+    np.testing.assert_allclose(
+        rows[["zum", "yum", "xum"]],
+        np.asarray(config.origin_zyx_um) + pixels * config.voxel_size_zyx_um,
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.cpu
 @pytest.mark.parametrize(

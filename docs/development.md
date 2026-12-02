@@ -146,8 +146,13 @@ and selecting an image keeps a lazy TensorStore view. Inference reads only the
 current volume or XY plane; fitting gathers ROI samples without rereading a
 whole volume. Batch detection reuses its loaded model without retaining input
 or enhancement images, and fitting reuses CUDA allocations between batches.
-`preview` describes interactive reproduction scope; batch execution reads the
-full spatial image. `batch_axes=true` processes all times and channels; otherwise
+`preview` describes interactive reproduction scope. The optional top-level
+`crop_zyx_px` restricts every selected volume to half-open source-pixel bounds
+`[z_start, z_stop, y_start, y_stop, x_start, x_stop]`. A null crop uses the full
+spatial image. Detection, tilt calibration and fitting ROI reads use the crop;
+candidate pixels, ROI bounds and fitted positions retain full-source geometry.
+Changing a crop invalidates centroid checkpoints, including an equal-sized crop
+at another location. `batch_axes=true` processes all times and channels; otherwise
 the explicit `timepoint` and `channel` select them. In 2D, each XY plane is
 processed separately, using the production 3D Gaussian with fixed physical Z
 and `sz=1 µm`.

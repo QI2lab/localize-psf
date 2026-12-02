@@ -225,19 +225,31 @@ def test_fit_filters_preview_batch_and_export(localization, scene, tmp_path):
 
 
 @pytest.mark.parametrize("all_axes", [False, True])
-def test_full_time_channel_scope_and_separate_xy_planes(localization, scene, all_axes):
+@pytest.mark.parametrize("cropped", [False, True])
+def test_full_time_channel_scope_and_separate_xy_planes(
+    localization, scene, all_axes, cropped, tmp_path
+):
     image, config, _ = scene
     image = image if config.fit_model == "3d" else np.repeat(image, 2, axis=0)
     counts = np.broadcast_to(image, (2, 2, *image.shape)).copy()
+    crop = None
+    if cropped:
+        crop = (2, 17, 8, 27, 9, 29) if config.fit_model == "3d" else (1, 2, 8, 27, 9, 29)
+        outside = np.ones(image.shape, bool)
+        outside[
+            tuple(slice(start, stop) for start, stop in zip(crop[::2], crop[1::2], strict=True))
+        ] = False
+        counts[:, :, outside] = np.nan
     config = config.model_copy(
         update={
             "batch_axes": all_axes,
+            "crop_zyx_px": crop,
             "timepoint": 1,
             "channel": 1,
             "preview": PreviewSettings(axes="tczyx"),
         }
     )
-    result = localization.localize_ufish_prior(counts, config)
+    result = localization.localize_ufish_prior(counts, config, tmp_path)
     assert result["candidate_timepoints"].flags.c_contiguous
     assert result["candidate_channels"].flags.c_contiguous
     pairs = set(zip(result["candidate_timepoints"], result["candidate_channels"], strict=True))
@@ -252,13 +264,47 @@ def test_full_time_channel_scope_and_separate_xy_planes(localization, scene, all
         )
         np.testing.assert_array_equal(record["candidate_ids"], expected)
     if config.fit_model == "2d":
-        assert set(result["candidate_centroids_zyx_px"][:, 0]) == {0, 1}
+        assert set(result["candidate_centroids_zyx_px"][:, 0]) == ({1} if cropped else {0, 1})
         np.testing.assert_allclose(
             result["fit_results"]["fit_params"][:, 3],
             config.origin_zyx_um[0]
             + result["candidate_centroids_zyx_px"][:, 0] * config.voxel_size_zyx_um[0],
         )
         np.testing.assert_array_equal(result["fit_results"]["fit_params"][:, 5], 1)
+    if cropped:
+        import pyarrow.parquet as pq
+
+        lo, hi = np.asarray(crop[::2]), np.asarray(crop[1::2])
+        assert np.all(result["candidate_centroids_zyx_px"] >= lo)
+        assert np.all(result["candidate_centroids_zyx_px"] < hi)
+        assert np.all(result["roi_bounds_zyx"][:, ::2] >= lo)
+        assert np.all(result["roi_bounds_zyx"][:, 1::2] <= hi)
+        checkpoint = pq.read_table(tmp_path / "centroids.parquet")
+        np.testing.assert_allclose(
+            np.column_stack([checkpoint[a + "_px"].to_numpy() for a in "zyx"]),
+            result["candidate_centroids_zyx_px"],
+        )
+        resumed = localization.localize_ufish_prior(counts, config, tmp_path)
+        np.testing.assert_array_equal(
+            resumed["candidate_centroids_zyx_px"], result["candidate_centroids_zyx_px"]
+        )
+        shifted = tuple(v + (1 if i in (2, 3) else 0) for i, v in enumerate(crop))
+        with pytest.raises(ValueError, match="different input or U-FISH settings"):
+            localization.localize_ufish_prior(
+                counts, config.model_copy(update={"crop_zyx_px": shifted}), tmp_path
+            )
+        localization.save_localizations(result, tmp_path)
+        features, metadata = localization.read_localizations(tmp_path)
+        np.testing.assert_array_equal(metadata["origin_zyx_um"], config.origin_zyx_um)
+        pixels = (
+            result["fit_results"]["fit_params"][:, (3, 2, 1)] - config.origin_zyx_um
+        ) / config.voxel_size_zyx_um
+        accepted = result["fit_results"]["filter_pass"]
+        np.testing.assert_allclose(
+            features[["z", "y", "x"]], pixels[accepted], rtol=1e-5, atol=1e-5
+        )
+        assert np.all(features[["z", "y", "x"]].to_numpy() >= lo - 1e-4)
+        assert np.all(features[["z", "y", "x"]].to_numpy() < hi + 1e-4)
 
 
 def test_checkpoint_identity_and_fit_only_reuse(localization, scene, tmp_path):
