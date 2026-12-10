@@ -75,8 +75,27 @@ Linux native builds use the declared CUDA 12.9/GCC 13 toolchain with a glibc
 and labels it `py3-none-manylinux_2_28_x86_64` only after checking its ELF
 dependencies. CI loads the resulting library and runs the native ABI unit
 tests on Ubuntu 22.04 (glibc 2.35), the base of Linux Mint 21.3. The compiled
-architecture set includes native `sm_86` code for RTX 3090 GPUs; those GPUs
+architecture set includes native `sm_86` code for RTX 3090 and RTX A6000 GPUs; those GPUs
 therefore do not need newer-toolkit PTX compilation on a CUDA 12 driver.
+
+The same Linux wheel covers both deployment targets without separate builds:
+
+| Operating system | GPU | Driver | CUDA build target |
+| --- | --- | --- | --- |
+| Linux Mint 21.3 | GeForce RTX 3090 | 535.309.01 | CUDA 12.9, native `sm_86` |
+| Ubuntu 22.04.5 LTS | RTX A6000 | 580.178.04 | CUDA 12.9, native `sm_86` |
+
+Driver 535 uses CUDA 12 minor-version compatibility for the native code; newer
+drivers such as 580 run CUDA 12 binaries through backward compatibility. The
+driver's maximum reported CUDA version does not select the build SDK.
+Both builds use the CUDA SDK pinned in `build_support/pyproject.toml`.
+
+The hosted Ubuntu 22.04 job verifies its glibc 2.35 baseline, builds and audits
+the portable wheel, runs compiled-library ABI unit tests including the `sm_86`
+target, and uploads the wheel with its SHA256 digest on every push and pull
+request. The optional self-hosted GPU job downloads that same run's artifact,
+verifies its digest and ABI, and runs real CUDA unit and integration tests.
+It never substitutes an older release wheel for the just-built artifact.
 
 The existing `gpufit-wheels-v1.2.0-r1` Linux artifact requires `GLIBC_2.38`
 and cannot load on Mint 21.3. Its replacement must be published as a new
@@ -112,7 +131,7 @@ The compiled ABI remains a required unit test in the CUDA build jobs.
 
 GitHub Actions runs the existing CPU/distribution checks on Windows and Linux.
 The [CUDA build workflow](../.github/workflows/gpu.yml) also runs on every
-push and pull request with Ubuntu 24.04 and Windows Server 2022, Python 3.12.10
+push and pull request with Ubuntu 22.04 and Windows Server 2022, Python 3.12.10
 and uv 0.12.3. Both jobs start with an empty uv cache, run
 `uv sync --locked --extra gpu`, and run production build-support and compiled ABI
 unit tests. The ABI unit tests check the pinned native source, precision,

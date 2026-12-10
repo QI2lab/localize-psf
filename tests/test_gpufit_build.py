@@ -30,7 +30,7 @@ def test_native_abi_matches_the_pinned_build(native_gpufit):
     assert capabilities["use_cublas"] is True
     assert capabilities["cuda_runtime_linkage"] == "static"
     assert capabilities["cublas_linkage"] == "shared"
-    assert "86" in capabilities["architectures"].split(";")  # RTX 3090 / Ampere.
+    assert "86" in capabilities["architectures"].split(";")  # RTX 3090 and RTX A6000 / Ampere.
     if sys.platform == "win32":
         assert capabilities["cuda_toolkit"].startswith("12.8.")
         assert capabilities["compiler"].startswith("MSVC 19.38.")

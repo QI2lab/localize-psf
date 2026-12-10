@@ -15,11 +15,15 @@ permissions:
 
 jobs:
   cuda-build:
-    name: CUDA source build (${{ matrix.os }})
+    name: CUDA source build (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2022]
+        include:
+          - os: ubuntu-22.04
+            target: Ubuntu 22.04 / Mint 21.3, CUDA 12.9, sm_86
+          - os: windows-2022
+            target: Windows x64, CUDA 12.8
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -58,6 +62,17 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/setup_windows_msvc.ps1
       - run: uv lock --check
+      - name: Check the Ubuntu 22.04 userspace baseline
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          uv run --no-project --python 3.12.10 python - <<'PY'
+          import platform
+          release = platform.freedesktop_os_release()
+          assert release["ID"] == "ubuntu" and release["VERSION_ID"] == "22.04", release
+          assert platform.libc_ver() == ("glibc", "2.35"), platform.libc_ver()
+          print(release["PRETTY_NAME"], platform.libc_ver())
+          PY
       - name: Build the universal-Python GPUfit platform wheel
         shell: pwsh
         run: |
@@ -131,13 +146,26 @@ jobs:
           version: '0.12.3'
           python-version: '3.12.10'
           enable-cache: false
-      - run: uv sync --locked --extra gpu --group test-cpu
+      - name: Download this run's portable Linux GPUfit wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: pygpufit-Linux-x64
+          path: wheelhouse
+      - name: Verify the built wheel's digest
+        working-directory: wheelhouse
+        run: sha256sum --check SHA256SUMS-linux-x86_64
+      - name: Install inference dependencies and this run's GPUfit build
+        run: |
+          uv sync --locked --extra gpu --extra example --group test-cpu --no-install-package pygpufit
+          uv pip install --no-deps wheelhouse/pygpufit-1.2.0-py3-none-manylinux_2_28_x86_64.whl
+      - name: Validate the installed compiled ABI and Ampere target
+        env:
+          LOCALIZE_PSF_REQUIRE_NATIVE_ABI: '1'
+        run: uv run --locked --no-sync pytest -q tests/test_gpufit_build.py
       - name: Run production CUDA unit and integration tests
         run: >-
           uv run --locked --no-sync pytest -q
           -m "(unit or integration) and gpu and not example and not monte_carlo"
-      - name: Install U-FISH inference dependencies
-        run: uv sync --locked --extra gpu --extra example --group test-cpu
       - name: Run real CPU and CUDA U-FISH inference integrations
         run: >-
           uv run --locked --no-sync pytest -q -m example
