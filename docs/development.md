@@ -66,9 +66,22 @@ string. The upstream correction is to inspect `self.device.type` instead of
 the unresolved `_device` value; resolving the public `device` property before
 loading weights also avoids this upstream bug.
 
-GitHub Actions alone uses `build_support` to create the release wheels from the
+Native wheel builds use `build_support` to create release wheels from the
 pinned QI2lab/Gpufit revision. Its isolated Linux and Windows toolchains never
 fall back to a system CUDA installation.
+
+Linux native builds use the declared CUDA 12.9/GCC 13 toolchain with a glibc
+2.28 sysroot. The build audits the compiled wheel with the pinned `auditwheel`
+and labels it `py3-none-manylinux_2_28_x86_64` only after checking its ELF
+dependencies. CI loads the resulting library and runs the native ABI unit
+tests on Ubuntu 22.04 (glibc 2.35), the base of Linux Mint 21.3. The compiled
+architecture set includes native `sm_86` code for RTX 3090 GPUs; those GPUs
+therefore do not need newer-toolkit PTX compilation on a CUDA 12 driver.
+
+The existing `gpufit-wheels-v1.2.0-r1` Linux artifact requires `GLIBC_2.38`
+and cannot load on Mint 21.3. Its replacement must be published as a new
+release asset before updating the package's pinned release URL and SHA256;
+the existing artifact and digest are immutable.
 
 Use the same root project for local GPU integration:
 

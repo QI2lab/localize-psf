@@ -7,7 +7,11 @@ name = "localize-psf-build-support"
 version = "0.1.0"
 description = "Environment-local CUDA toolchain for localize-psf native builds."
 requires-python = ">=3.12"
-dependencies = ["cmake==3.31.10"]
+dependencies = [
+  "cmake==3.31.10",
+  "auditwheel==6.6.0; sys_platform == 'linux'",
+  "patchelf==0.17.2.4; sys_platform == 'linux'",
+]
 
 [project.scripts]
 localize-gpu-cmake = "localize_psf_build_support.cmake:main"
@@ -33,12 +37,13 @@ cache-keys = [
 micromamba-url = "https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.3.3-0.tar.bz2"
 micromamba-sha256 = "e7274528ceb9c20d048a428d6c22d7e02e268f8ffb762c4c365422347c8b8ba2"
 # conda-forge: cuda-nvcc/cudart-dev/cudart-static=12.9, libcublas-dev=12.9,
-# gcc_linux-64/gxx_linux-64=13, sysroot_linux-64=2.39; exact transitive closure.
+# gcc_linux-64/gxx_linux-64=13, sysroot_linux-64=2.28; exact transitive closure.
+# The older sysroot supports Mint 21.3 / Ubuntu 22.04 without newer glibc symbols.
 packages = [
   "https://conda.anaconda.org/conda-forge/noarch/cuda-version-12.9-h4f385c5_3.conda#5f5f428031933f117ff9f7fcc650e6ea1b3fef5936cf84aa24af79167513b656",
   "https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-64-13.4.0-h6963c3b_120.conda#c322903ff3c6330ad9a9da72b2b86503595fc072a7d90405021491168c21701c",
   "https://conda.anaconda.org/conda-forge/noarch/libgcc-devel_linux-64-13.4.0-hd1d28cc_120.conda#46f98e05c26957fffbc9224e70fc16218e5bc3d432288b6baf7e89619d517030",
-  "https://conda.anaconda.org/conda-forge/noarch/kernel-headers_linux-64-6.12.0-he073ed8_6.conda#73b11f31db6c9ebe63d900334fa4f46859aa1ddd8f37cfa5f25a043e0a59253c",
+  "https://conda.anaconda.org/conda-forge/noarch/kernel-headers_linux-64-4.18.0-he073ed8_9.conda#41557eeadf641de6aeae49486cef30d02a6912d8da98585d687894afd65b356a",
   "https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda#2b7ca858879f183ce2dcc65b300f48a0133d5430550f35b23d80d405a0788dbf",
   "https://conda.anaconda.org/conda-forge/noarch/cuda-driver-dev_linux-64-12.9.79-h3f2d84a_0.conda#a15574d966e73135a79d5e6570c87e13accdb44bd432449b5deea71644ad442c",
   "https://conda.anaconda.org/conda-forge/noarch/libnvptxcompiler-dev_linux-64-12.9.86-ha770c72_2.conda#17952c32eac197a59c119fdf3fb6f08c6a29c225a80bae141ac904ad212b87dd",
@@ -47,7 +52,7 @@ packages = [
   "https://conda.anaconda.org/conda-forge/noarch/cuda-cccl_linux-64-12.9.27-ha770c72_1.conda#3cd38ff0fe130d10fd8933964a3f1b7f7a7c24aa89390f92fc4ab590d4ea40f7",
   "https://conda.anaconda.org/conda-forge/noarch/cuda-cudart-static_linux-64-12.9.79-h3f2d84a_0.conda#d435f8a19b59b52ce460ee3a6bfd877288a0d1d645119a6ba60f1c3627dc5032",
   "https://conda.anaconda.org/conda-forge/noarch/cuda-cudart_linux-64-12.9.79-h3f2d84a_0.conda#6cde0ace2b995b49d0db2eefb7bc30bf00ffc06bb98ef7113632dec8f8907475",
-  "https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.39-hc4b9eeb_6.conda#7d235e4337f122f3439d0196e1c1c6e715a5b88fcbf24f944510186c84168e45",
+  "https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda#c47299fe37aebb0fcf674b3be588e67e4afb86225be4b0d452c7eb75c086b851",
   "https://conda.anaconda.org/conda-forge/noarch/cuda-cudart-dev_linux-64-12.9.79-h3f2d84a_0.conda#ffe86ed0144315b276f18020d836c8ef05bf971054cf7c3eb167af92494080d5",
   "https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_7.conda#92a0bb350c7be6a4eedcb4e111c60aefd176018e6b1c009a6e025dbe9bbcd758",
   "https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-h25fd6f3_3.conda#eb8a0db0aa570124f7d2a93d7c7f596e3390df5e047818d873baad32985fc736",
