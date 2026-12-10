@@ -98,9 +98,11 @@ verifies its digest and ABI, and runs real CUDA unit and integration tests.
 It never substitutes an older release wheel for the just-built artifact.
 
 The existing `gpufit-wheels-v1.2.0-r1` Linux artifact requires `GLIBC_2.38`
-and cannot load on Mint 21.3. Its replacement must be published as a new
-release asset before updating the package's pinned release URL and SHA256;
-the existing artifact and digest are immutable.
+and cannot load on Mint 21.3 or Ubuntu 22.04. The portable replacement is
+configured as `gpufit-wheels-v1.2.0-r2` in
+`[tool.localize-psf.gpufit-wheels]` in `pyproject.toml`. It replaces the Linux
+dependency for all supported Linux x86-64 systems; separate Mint and Ubuntu
+wheels are unnecessary. The existing release assets and digests stay immutable.
 
 Use the same root project for local GPU integration:
 
@@ -147,10 +149,26 @@ The CUDA build job also builds the locked GPUfit source as one `py3-none`
 wheel for each supported platform: Windows x64 and Linux x86-64. It installs
 that wheel into the locked project environment and runs the production native
 ABI unit tests before uploading the wheel and its SHA256 digest as workflow
-artifacts. Pushing a `gpufit-wheels-*` tag publishes both platform wheels and
-digests as versioned GitHub Release assets. The `gpu` dependency uses the
-platform-specific assets from `gpufit-wheels-v1.2.0-r1` and pins their SHA256
-digests.
+artifacts. Pushing the release tag declared in `pyproject.toml` publishes both
+platform wheels and digests as versioned GitHub Release assets. Alternatively,
+dispatch the workflow from the release branch with **publish_release** enabled;
+it creates the declared tag at the source commit when publishing. Each new
+release must use a new tag; published assets are never replaced.
+
+The release job checks both wheel files against the build jobs' recorded
+checksums before preparing their dependency URLs. After publishing the assets,
+it regenerates `uv.lock`, validates the lock and distribution build, and commits
+both platform dependency pins to the source branch. This uses the actual
+published wheel hashes rather than predicting the bytes of a future build.
+Until that job succeeds, dependencies continue to use the previous release.
+The repository must allow its Actions token to push dependency updates to the
+release branch. Tag builds select the branch whose head matches the tag (the
+default branch wins if it also matches); ambiguous branches require a workflow
+dispatch from the intended branch.
+
+Downstream packages with an immutable Git dependency, including
+`napari-localize-psf`, must then pin the resulting dependency-update commit and
+regenerate their lockfile so they install the portable wheel too.
 
 To automate numerical CUDA tests, register a Linux x86_64 self-hosted runner
 with the `gpu` label and a working NVIDIA driver. In Actions, select **CUDA

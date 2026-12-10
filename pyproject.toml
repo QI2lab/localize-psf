@@ -62,6 +62,13 @@ torch = [
   {index = "pytorch-cu129", extra = "example", marker = "sys_platform == 'linux' or sys_platform == 'win32'"},
 ]
 
+# Release automation publishes these tested artifacts, then pins their actual
+# release URLs and SHA256 digests above and regenerates uv.lock on this branch.
+[tool.localize-psf.gpufit-wheels]
+release-tag = "gpufit-wheels-v1.2.0-r2"
+linux-wheel = "pygpufit-1.2.0-py3-none-manylinux_2_28_x86_64.whl"
+windows-wheel = "pygpufit-1.2.0-py3-none-win_amd64.whl"
+
 [[tool.uv.index]]
 name = "pytorch-cu129"
 url = "https://download.pytorch.org/whl/cu129"
