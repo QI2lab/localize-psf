@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 DEFAULT_PSF_ROI_SIZE_PX: tuple[int, int, int] = (11, 21, 21)
 
+type GaussianModel = Literal["2d_symmetric", "2d_asymmetric", "3d", "3d_tilted"]
+
 Positive = Annotated[float, Field(gt=0)]
 
 
@@ -96,7 +98,7 @@ class LocalizationConfig(BaseModel):
     input_uri: str = ""
     source_layer: str = ""
     fit_model: Literal["2d", "3d"] = "3d"
-    psf_model: Literal["gaussian", "tilted_gaussian"] = "gaussian"
+    psf_model: Literal["gaussian", "asymmetric_gaussian", "tilted_gaussian"] = "gaussian"
     psf_tilt_yz_rad: float | None = Field(
         default=None,
         ge=-pi / 2,
@@ -163,6 +165,8 @@ class LocalizationConfig(BaseModel):
         """Keep the native model contract and physical parameter domains explicit."""
         if self.psf_model == "tilted_gaussian" and self.fit_model != "3d":
             raise ValueError("Tilted Gaussian fitting requires 3D data")
+        if self.psf_model == "asymmetric_gaussian" and self.fit_model != "2d":
+            raise ValueError("Asymmetric Gaussian fitting requires 2D data")
         if set(self.fit_parameters) != {"amp", "cx", "cy", "cz", "sxy", "sz", "bg"}:
             raise ValueError("Fit parameters must match the upstream Gaussian model")
         for name in ("amp", "bg", "sxy", "sz"):

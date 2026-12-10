@@ -10,7 +10,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from itertools import product
-from os import PathLike, fsync
+from os import PathLike, fspath, fsync
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +19,12 @@ import numpy as np
 import typer
 
 from localize_psf.batch_fitting import _accumulate_fit_batch
-from localize_psf.config import DEFAULT_PSF_ROI_SIZE_PX, LocalizationConfig, Parameter
+from localize_psf.config import (
+    DEFAULT_PSF_ROI_SIZE_PX,
+    GaussianModel,
+    LocalizationConfig,
+    Parameter,
+)
 from localize_psf.fit import fit_model
 from localize_psf.fit_psf import average_exp_psfs, get_psf_coords
 from localize_psf.fit_psf import gaussian3d_psf_model as gaussian3d_psf_model
@@ -452,6 +457,9 @@ def localize_ufish_prior(
     data: np.ndarray | TensorStore | str | PathLike,
     metadata: Mapping | LocalizationConfig | None = None,
     output_dir: str | PathLike | None = None,
+    *,
+    ufish_weights: str | PathLike[str] | None = None,
+    model: GaussianModel | None = None,
 ) -> LocalizationResult:
     """Run shared CUDA detection and bounded fits on full spatial input.
 
@@ -467,6 +475,27 @@ def localize_ufish_prior(
     output_dir : str or os.PathLike, optional
         Centroid checkpoint directory. Geometry/detector changes invalidate
         existing checkpoints; fitting-only changes reuse their centroids.
+    ufish_weights : str or os.PathLike, optional
+        U-FISH checkpoint name or existing local .pth/.onnx file. Overrides
+        metadata's ``ufish_weights`` without modifying the supplied mapping or
+        configuration. When omitted or None, use metadata's model or this
+        workflow's default, ``finetune_models/v1.0.1-suntag_model.pth``.
+        U-FISH expects these checkpoint names:
+
+        - Generic (U-FISH's own default): ``v1.0-alldata-ufish_c32.onnx``.
+        - SunTag (PyTorch): ``finetune_models/v1.0.1-suntag_model.pth``.
+        - SunTag (ONNX): ``finetune_models/v1.0.1-suntag_model.onnx``.
+
+        Named checkpoints are downloaded and cached automatically by U-FISH.
+    model : {'2d_symmetric', '2d_asymmetric', '3d', '3d_tilted'}, optional
+        Gaussian fitting model, overriding metadata's ``fit_model`` and
+        ``psf_model`` for this call without modifying the supplied settings.
+        ``2d_symmetric`` fits one shared XY width; ``2d_asymmetric`` fits
+        independent X/Y widths. Both process each XY plane independently.
+        ``3d`` fits a shared XY width and a separate Z width. ``3d_tilted`` fits
+        three principal widths with a shared YZ tilt, supplied through metadata's
+        ``psf_tilt_yz_rad`` or calibrated automatically from isolated spots.
+        When omitted or None, use metadata's model or the ``3d`` default.
 
     Returns
     -------
@@ -494,6 +523,18 @@ def localize_ufish_prior(
         if isinstance(metadata, LocalizationConfig)
         else dict(metadata or {})
     )
+    if ufish_weights is not None:
+        raw["ufish_weights"] = fspath(ufish_weights)
+    if model is not None:
+        models = {
+            "2d_symmetric": ("2d", "gaussian"),
+            "2d_asymmetric": ("2d", "asymmetric_gaussian"),
+            "3d": ("3d", "gaussian"),
+            "3d_tilted": ("3d", "tilted_gaussian"),
+        }
+        if not isinstance(model, str) or model not in models:
+            raise ValueError(f"model must be one of {tuple(models)}")
+        raw["fit_model"], raw["psf_model"] = models[model]
     versioned = "schema_version" in raw
     if versioned:
         config = LocalizationConfig.model_validate_json(json.dumps(raw))
@@ -745,7 +786,7 @@ def localize_ufish_prior(
         }
         if len(configs) == 1:
             metadata["psf_tilt_yz_rad"] = next(iter(configs.values())).psf_tilt_yz_rad
-    model = gaussian_model(representative)
+    fitting_model = gaussian_model(representative)
     for key, first, last in tqdm(
         zip(inference_keys, offsets[:-1], offsets[1:], strict=True),
         total=len(inference_keys),
@@ -770,7 +811,13 @@ def localize_ufish_prior(
             )
             truncated = counts != np.prod(roi_size)
             batch = fit_packed_rois(
-                values, coordinates, counts, centers[selected], config, truncated, model=model
+                values,
+                coordinates,
+                counts,
+                centers[selected],
+                config,
+                truncated,
+                model=fitting_model,
             )
             fits = _accumulate_fit_batch(fits, batch, start, len(candidates))
         del footprint, image
@@ -798,7 +845,7 @@ def localize_ufish_prior(
             np.empty((0, 3)),
             representative,
             np.empty(0, bool),
-            model=model,
+            model=fitting_model,
         )
     volume_offsets = offsets[:: data.shape[2] if mode == "2d" else 1]
     volumes = {
@@ -811,7 +858,7 @@ def localize_ufish_prior(
     }
     result = dict(
         metadata=metadata,
-        parameter_names=tuple(model.parameter_names),
+        parameter_names=tuple(fitting_model.parameter_names),
         candidate_centroids_zyx_px=candidates,
         candidate_centroids_zyx_um=centers,
         candidate_timepoints=times,
@@ -1005,11 +1052,13 @@ def to_trackpy_dataframe(table: Table, *, converged_only: bool = True) -> DataFr
     parameters = table["fit_params"].combine_chunks().flatten().to_numpy().reshape(-1, len(names))
     if "sxy" in names:
         widths = parameters[:, [4, 4, 5]]
-    else:
+    elif "phi" in names:
         from localize_psf.rotation import euler_mat
 
         rotation = euler_mat(*parameters[:, 8:].T)
         widths = np.sqrt(np.einsum("ijn,nj->ni", rotation**2, parameters[:, 4:7] ** 2))
+    else:
+        widths = parameters[:, [names.index(name) for name in ("sx", "sy", "sz")]]
     if "center_covariance_zyx" in table.column_names:
         covariance = table["center_covariance_zyx"].combine_chunks().flatten().flatten().to_numpy()
         covariance = covariance.reshape(-1, 3, 3)

@@ -43,6 +43,29 @@ manual toolchain activation. The NVIDIA driver remains the only host
 prerequisite for GPU execution. Other operating systems and architectures are
 not supported by the declared GPU extra.
 
+The example dependencies explicitly include ONNX Runtime: U-FISH declares the
+`onnx` model-format package but leaves inference runtimes to its consumers.
+Linux and Windows use `onnxruntime-gpu[cuda,cudnn]>=1.21,<1.26`, aligned with
+CUDA 12 and cuDNN 9; other platforms use the CPU runtime. The GPU runtime also
+provides CPU execution when no CUDA device is available. PyTorch is pinned to
+2.9.0 on Linux and Windows in distribution metadata as well as the lock, so
+installers that do not use the project sources cannot select a CUDA 13 build.
+`uv sync` uses the configured CUDA 12.9 PyTorch index.
+
+Before loading ONNX weights, the detector preloads the installed runtime
+libraries using ONNX Runtime's loader. It follows the current PyTorch CUDA
+device and verifies the session's active providers, raising if CUDA setup
+failed and ONNX Runtime fell back to CPU. Detection uses CPU automatically
+when CUDA is unavailable. The existing batch fitting workflow still requires
+CUDA. The library-loading details are handled internally.
+
+The pinned U-FISH ONNX loader also calls `_device.startswith("cuda")` before
+resolving the default device, so a standalone `UFish().load_weights()` raises
+`AttributeError` before session creation. Our loader passes a resolved device
+string. The upstream correction is to inspect `self.device.type` instead of
+the unresolved `_device` value; resolving the public `device` property before
+loading weights also avoids this upstream bug.
+
 GitHub Actions alone uses `build_support` to create the release wheels from the
 pinned QI2lab/Gpufit revision. Its isolated Linux and Windows toolchains never
 fall back to a system CUDA installation.
@@ -149,8 +172,18 @@ or enhancement images, and fitting reuses CUDA allocations between batches.
 `preview` describes interactive reproduction scope; batch execution reads the
 full spatial image. `batch_axes=true` processes all times and channels; otherwise
 the explicit `timepoint` and `channel` select them. In 2D, each XY plane is
-processed separately, using the production 3D Gaussian with fixed physical Z
-and `sz=1 µm`.
+processed separately with fixed physical Z and `sz=1 µm`. The
+`psf_model="gaussian"` setting fits one shared XY width;
+`psf_model="asymmetric_gaussian"` fits independent X/Y widths using the native
+asymmetric Gaussian. Both widths use the shared `sxy` bounds/initial-value
+policy. Asymmetric Gaussian configuration requires `fit_model="2d"`.
+
+Python callers can pass `model="2d_symmetric"`, `"2d_asymmetric"`, `"3d"`,
+or `"3d_tilted"` to `localize_ufish_prior` to override the two configuration
+fields for one call. The override is validated and saved in result metadata;
+the supplied mapping/configuration is not modified. Each result includes its
+native `parameter_names`: 7 values for symmetric 2D/3D, 8 for asymmetric 2D,
+and 11 for tilted 3D. Parquet and Trackpy preserve the separate X/Y widths.
 
 Centers use µm offsets from each prior. Explicit bounds intersect the ROI;
 null starts retain production estimates, and infeasible starts are rejected

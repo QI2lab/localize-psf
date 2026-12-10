@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from itertools import combinations
-from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +18,11 @@ if TYPE_CHECKING:
     from tensorstore import TensorStore
     from ufish.api import UFish
 
-    from localize_psf.fit_psf import gaussian3d_asymmetric_rotated_pixelated, gaussian3d_psf_model
+    from localize_psf.fit_psf import (
+        gaussian3d_asymmetric_pixelated,
+        gaussian3d_asymmetric_rotated_pixelated,
+        gaussian3d_psf_model,
+    )
 
 
 # Preserve the caller's public type name for the production fitter's result dictionary.
@@ -36,7 +39,7 @@ def fit_filter_mask(
 ) -> NDArray[np.bool_]:
     """Return post-fit acceptance without removing candidates or changing evidence.
 
-    ``parameters`` has shape (N,7) or (N,11) in the native Gaussian parameter order;
+    ``parameters`` has shape (N,7), (N,8) or (N,11) in native Gaussian parameter order;
     column zero is amplitude in original image counts. ``success`` and optional
     ``covariance_valid`` are upstream boolean (N,) flags. All selected conditions
     must pass. Missing covariance raises when either covariance selector is used.
@@ -167,7 +170,8 @@ class Detector:
     def __init__(self) -> None:
         self._detector: UFish | None = None
         self._weights: str | None = None
-        self._key: tuple[int, bool, bool, int, str, str] | None = None
+        self._device: str | None = None
+        self._key: tuple[int, bool, bool, int, str, str, str] | None = None
         self._image: np.ndarray | None = None
         self._enhanced: NDArray[np.float32] | None = None
         self._edge_distances: list[np.ndarray] | None = None
@@ -175,18 +179,22 @@ class Detector:
     def detect(
         self, image: np.ndarray, config: LocalizationConfig, *, cache: bool = True
     ) -> tuple[NDArray[np.float64], NDArray[np.float32]]:
-        """Run CUDA U-FISH with the exported weights and inference settings.
+        """Run U-FISH with the exported weights and inference settings.
 
         ``image`` supplies original ZYX counts (singleton Z in 2D). ``config``
         supplies weights, dimensional mode, blending, threshold and batch size.
         Return (crop-local ZYX pixel priors, enhancement). Priors have shape
         (N,3), with zero Z in 2D; enhancement is float32 ZYX or YX respectively.
 
-        ``ufish_median_filter`` applies CuPy's size-3 GPU median filter with
+        Use the current PyTorch CUDA device when available and CPU otherwise.
+        ONNX sessions preload package runtime libraries and validate CUDA use.
+        Changing the current device also invalidates the loaded model and cache.
+
+        ``ufish_median_filter`` applies a size-3 median filter with
         reflected borders before prediction: 3x3x3 in ZYX or 3x3 in YX for 2D.
         T/C selection happens before this interface; neither axis is filtered.
         The original image is never modified and remains the fitting input and
-        edge-footprint reference. There is no CPU preprocessing fallback.
+        edge-footprint reference. Filtering runs on the inference device.
 
         ``exclude_edge_centroids`` removes a voxel-grid distance band at the
         array faces and the nonzero data footprint in each axis projection.
@@ -204,11 +212,14 @@ class Detector:
         median setting or batch size invalidates enhancement. ``cache=False`` streams batch
         volumes without retaining images; loaded weights are reused in both modes.
         """
-        from ufish.api import UFish
+        import torch
+
+        from ._ufish import load_ufish
 
         axes = "yx" if config.fit_model == "2d" else "zyx"
         if image.ndim != 3 or (axes == "yx" and image.shape[0] != 1):
             raise ValueError("Detection requires ZYX counts, with a single XY plane in 2D")
+        device = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
         key = (
             id(image),
             config.blend_3d,
@@ -216,27 +227,33 @@ class Detector:
             config.inference_batch_size,
             config.ufish_weights,
             axes,
+            device,
         )
         if not cache or self._key != key:
             self._enhanced = self._image = self._key = None
             self._edge_distances = None
-            if self._detector is None or self._weights != config.ufish_weights:
-                self._weights = None
-                self._detector = UFish(device="cuda")
-                weights = config.ufish_weights
-                if Path(weights).is_file():
-                    self._detector.load_weights(weights_path=weights)
-                else:
-                    self._detector.load_weights(weights_file=weights)
-                self._weights = weights
+            if (
+                self._detector is None
+                or self._weights != config.ufish_weights
+                or self._device != device
+            ):
+                self._weights = self._device = None
+                self._detector = load_ufish(config.ufish_weights, device)
+                self._weights, self._device = config.ufish_weights, device
             inference_image = image[0] if axes == "yx" else image
             if config.ufish_median_filter:
-                import cupy as cp
-                from cupyx.scipy.ndimage import median_filter
+                if device == "cpu":
+                    from scipy.ndimage import median_filter
 
-                inference_image = cp.asnumpy(
-                    median_filter(cp.asarray(inference_image), size=3, mode="reflect")
-                )
+                    inference_image = median_filter(inference_image, size=3, mode="reflect")
+                else:
+                    import cupy as cp
+                    from cupyx.scipy.ndimage import median_filter
+
+                    with cp.cuda.Device(torch.cuda.current_device()):
+                        inference_image = cp.asnumpy(
+                            median_filter(cp.asarray(inference_image), size=3, mode="reflect")
+                        )
             spots, enhanced = self._detector.predict(
                 inference_image,
                 axes=axes,
@@ -295,7 +312,7 @@ class Detector:
         loaded = self._detector is not None
         self._detector = self._enhanced = self._key = self._image = None
         self._edge_distances = None
-        self._weights = None
+        self._weights = self._device = None
         if loaded:
             import torch
 
@@ -305,15 +322,18 @@ class Detector:
 def optical_parameters(config: LocalizationConfig) -> dict[str, tuple[float, float, float]]:
     """Return nominal optical FWHM and nominal/lower/upper sigmas as ZYX µm triples.
 
-    Uses CUDA ``gaussian_width_bounds`` with the configuration's NA, wavelength,
+    Uses ``gaussian_width_bounds`` with the configuration's NA, wavelength,
     refractive index, voxel spacing and relative sigma range. Result keys are
     ``nominal_sigma_zyx_um``, ``lower_sigma_zyx_um``, ``upper_sigma_zyx_um`` and
     ``nominal_fwhm_zyx_um``. FWHM is 2*sqrt(2*ln(2)) times the nominal sigma;
     ``collapse_distance_zyx_um`` is one nominal FWHM for both priors and fits,
     interpreted as an axial Z limit and a radial XY limit by filter_nearby_peaks.
     """
+    import torch
+
     from localize_psf.optical_bounds import gaussian_width_bounds
 
+    use_gpu = torch.cuda.is_available()
     result = gaussian_width_bounds(
         config.numerical_aperture,
         config.wavelength_um,
@@ -321,27 +341,32 @@ def optical_parameters(config: LocalizationConfig) -> dict[str, tuple[float, flo
         config.voxel_size_zyx_um,
         relative_sigma_range=config.relative_sigma_range,
         sampling_floor_pixels=0,
-        use_gpu=True,
+        use_gpu=use_gpu,
     )
     result["nominal_fwhm_zyx_um"] = 2 * np.sqrt(2 * np.log(2)) * result["nominal_sigma_zyx_um"]
     result["collapse_distance_zyx_um"] = result["nominal_fwhm_zyx_um"]
-    return {name: tuple(value.get().tolist()) for name, value in result.items()}
+    return {
+        name: tuple((value.get() if use_gpu else value).tolist()) for name, value in result.items()
+    }
 
 
 def gaussian_model(
     config: LocalizationConfig,
-) -> gaussian3d_psf_model | gaussian3d_asymmetric_rotated_pixelated:
+) -> (
+    gaussian3d_psf_model | gaussian3d_asymmetric_pixelated | gaussian3d_asymmetric_rotated_pixelated
+):
     """Select the existing native model; tilted fits use fixed XYZ Euler angles."""
     from localize_psf.fit_psf import (
+        gaussian3d_asymmetric_pixelated,
         gaussian3d_asymmetric_rotated_pixelated,
         gaussian3d_psf_model,
     )
 
-    return (
-        gaussian3d_asymmetric_rotated_pixelated()
-        if config.psf_model == "tilted_gaussian"
-        else gaussian3d_psf_model()
-    )
+    if config.psf_model == "tilted_gaussian":
+        return gaussian3d_asymmetric_rotated_pixelated()
+    if config.psf_model == "asymmetric_gaussian":
+        return gaussian3d_asymmetric_pixelated()
+    return gaussian3d_psf_model()
 
 
 def calibrate_tilt(
@@ -501,9 +526,10 @@ def fit_spots(
     ``collapse_close_priors`` is enabled, using the same optical distance as
     prior suppression. ``collapse_distance_zyx_um`` records that distance for
     interactive re-filtering; null disables collapse. Raw fit rows are retained.
-    Fitted positions and widths use µm. 2D
-    requires one XY plane and fixes the native 3D Gaussian's cz to that plane's
-    physical Z and sz to 1 µm. CUDA workspaces are reused between fit batches.
+    Fitted positions and widths use µm. 2D requires one XY plane and fixes cz to
+    that plane's physical Z and sz to 1 µm. Symmetric 2D fits a shared sxy;
+    asymmetric 2D fits independent sx and sy using the shared sxy policy.
+    CUDA workspaces are reused between fit batches.
 
     ``cancelled`` is an optional Event checked between batches; cancellation
     raises CancelledError. ``progress`` optionally receives each batch's status
@@ -604,7 +630,12 @@ def fit_packed_rois(
     config: LocalizationConfig,
     truncated: np.ndarray | CudaArray,
     *,
-    model: gaussian3d_psf_model | gaussian3d_asymmetric_rotated_pixelated | None = None,
+    model: (
+        gaussian3d_psf_model
+        | gaussian3d_asymmetric_pixelated
+        | gaussian3d_asymmetric_rotated_pixelated
+        | None
+    ) = None,
 ) -> FitResults:
     """Apply exported parameter policy and GPUfit to packed original counts.
 
@@ -636,16 +667,17 @@ def fit_packed_rois(
             gaussian3d_psf_model().estimate_parameters(values, coordinates, num_preserved_dims=1),
             dtype=float,
         )
-        if config.psf_model == "tilted_gaussian":
+        if config.psf_model in {"asymmetric_gaussian", "tilted_gaussian"}:
             initial = np.column_stack(
                 (
                     initial[:, :4],
                     initial[:, 4],
                     initial[:, 4],
                     initial[:, 5:],
-                    np.zeros((len(values), 3)),
                 )
             )
+            if config.psf_model == "tilted_gaussian":
+                initial = np.column_stack((initial, np.zeros((len(values), 3))))
         coordinates = tuple(_host_array(c, dtype=float) for c in coordinates)
         sizes = _host_array(sizes)
         limits = [
@@ -673,10 +705,12 @@ def fit_packed_rois(
                 initial[:, i] = base + policy.initial
             fixed[i] = policy.fixed
         if config.fit_model == "2d":
-            initial[:, 3], initial[:, 5] = centers[:, 0], 1
-            lower[:, 3] = upper[:, 3] = initial[:, 3]
-            lower[:, 5] = upper[:, 5] = 1
-            fixed[[3, 5]] = True
+            axial_center = model.parameter_names.index("cz")
+            axial_width = model.parameter_names.index("sz")
+            initial[:, axial_center], initial[:, axial_width] = centers[:, 0], 1
+            lower[:, axial_center] = upper[:, axial_center] = initial[:, axial_center]
+            lower[:, axial_width] = upper[:, axial_width] = 1
+            fixed[[axial_center, axial_width]] = True
     else:
         initial = lower = upper = np.empty((0, model.nparams))
     result = fit_rois(

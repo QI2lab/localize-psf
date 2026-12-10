@@ -1,8 +1,8 @@
 # 3D localization with U-FISH priors
 
 [localize_ufish_prior.py](localize_ufish_prior.py) detects candidate coordinates
-with CUDA U-FISH and its SunTag checkpoint, then fits the original counts using
-`gaussian3d_psf_model` and GPUfit Poisson MLE. Static bead data can also produce
+with U-FISH and a selectable model (SunTag by default), then fits the original
+counts using `gaussian3d_psf_model` and GPUfit Poisson MLE. Static bead data can also produce
 an average PSF, focus gradient and field curvature.
 
 Input is a NumPy array or OME-Zarr path/URL. Values must already be finite,
@@ -40,21 +40,29 @@ metadata = {
     "relative_sigma_range": (0.5, 2.0),
     "fit_roi_size_um": (3.0, 1.5, 1.5),
 }
-result = localize_ufish_prior("spots.ome.zarr", metadata, output_dir="localizations")
+result = localize_ufish_prior(
+    "spots.ome.zarr",
+    metadata,
+    output_dir="localizations",
+    ufish_weights="finetune_models/v1.0.1-suntag_model.pth",
+    model="3d",
+)
 
 accepted = result["fit_results"]["success"]
 parameters = result["fit_results"]["fit_params"][accepted]
 centers_zyx_um = parameters[:, (3, 2, 1)]
 ```
 
-Parameter order is `(amp, cx, cy, cz, sxy, sz, bg)`. Positions and widths are in
+For the default 3D model, parameter order is `(amp, cx, cy, cz, sxy, sz, bg)`.
+Other models report their order in `result["parameter_names"]`. Positions and widths are in
 micrometres; center covariance uses ZYX order and squared micrometres. Optical
 width bounds use the production `gaussian_width_bounds` helper with no sampling
 floor. Amplitude/background are nonnegative and centers stay within their ROI.
 All candidates keep their result rows. Convergence, active bounds, truncation
 and Poisson covariance are reported by production `fit_rois`.
 
-For tilted 3D fitting, set `psf_model="tilted_gaussian"`. A null
+For tilted 3D fitting, pass `model="3d_tilted"` or set
+`psf_model="tilted_gaussian"` in metadata. A null
 `psf_tilt_yz_rad` automatically calibrates isolated, fully supported spots;
 batch calibrates once per channel from the first eligible volume. Previews
 return the calibrated angle for JSON export and batch reuse. Fits use
@@ -115,6 +123,95 @@ on one emitter. Amplitude/status filters run first; overlapping eligible fits
 prefer convergence, then valid covariance, then higher amplitude. Original fit
 rows and candidate IDs remain available, while `filter_pass` selects accepted
 fits for previews and exports. Timepoints, channels and 2D planes stay independent.
+
+# Choosing the Gaussian fitting model
+
+Pass `model=` to `localize_ufish_prior` to select the fit independently of the
+U-FISH detection weights:
+
+| `model` | Fit | Equivalent configuration |
+| --- | --- | --- |
+| `"2d_symmetric"` | One shared X/Y Gaussian width | `fit_model="2d", psf_model="gaussian"` |
+| `"2d_asymmetric"` | Independent X and Y Gaussian widths, aligned to the image axes | `fit_model="2d", psf_model="asymmetric_gaussian"` |
+| `"3d"` | Shared X/Y width and separate Z width (default) | `fit_model="3d", psf_model="gaussian"` |
+| `"3d_tilted"` | Three principal widths with a shared YZ tilt | `fit_model="3d", psf_model="tilted_gaussian"` |
+
+```python
+result = localize_ufish_prior(
+    "spots.ome.zarr",
+    metadata,
+    output_dir="asymmetric-2d-localizations",
+    ufish_weights="v1.0-alldata-ufish_c32.onnx",
+    model="2d_asymmetric",
+)
+```
+
+The keyword overrides `fit_model` and `psf_model` in the supplied metadata
+mapping or `LocalizationConfig` for this call without modifying that object.
+Omit it (or pass `None`) to use the supplied settings or the default 3D model.
+The equivalent configuration fields in the table also work in JSON.
+
+Both 2D models fit each XY plane independently, retaining that plane's physical
+Z coordinate. The reported `cz` and `sz=1 µm` are fixed adapter values;
+they are not measured axial positions or widths. Symmetric 2D retains the
+seven-parameter order used by 3D. Asymmetric 2D reports
+`(A, cx, cy, cz, sx, sy, sz, bg)`, with separate X/Y widths in Parquet and
+Trackpy exports. Both widths follow the `fit_parameters["sxy"]` bounds and
+initial-value policy while being fitted independently. Tilted 3D reports
+`(A, cx, cy, cz, sx, sy, sz, bg, phi, theta, psi)`.
+
+For tilted 3D, set `metadata["psf_tilt_yz_rad"]` to a calibrated angle in
+radians, or leave it null to calibrate automatically from at least three
+isolated, fully supported spots. The shared lateral `sxy` policy applies to
+both principal lateral widths. Switching between symmetric and asymmetric 2D
+can reuse centroid checkpoints; changing between 2D and 3D requires fresh
+detection in a new output directory.
+
+# Choosing the U-FISH model
+
+Pass `ufish_weights=` directly to `localize_ufish_prior` in Python, or set
+`ufish_weights` in the metadata mapping or the JSON passed to `--metadata`.
+This selects the detection model; `model=` separately selects the Gaussian
+model used to fit the detected spots, as described above.
+
+| Model | `ufish_weights` |
+| --- | --- |
+| SunTag (default) | `finetune_models/v1.0.1-suntag_model.pth` |
+| SunTag, ONNX weights | `finetune_models/v1.0.1-suntag_model.onnx` |
+| Generic U-FISH | `v1.0-alldata-ufish_c32.onnx` |
+| Your own trained model | Path to an existing `.pth` or `.onnx` file |
+
+For example, choose the generic model in Python:
+
+```python
+result = localize_ufish_prior(
+    "spots.ome.zarr",
+    metadata,
+    output_dir="generic-localizations",
+    ufish_weights="v1.0-alldata-ufish_c32.onnx",
+)
+```
+
+The keyword accepts a checkpoint name, a local filename or a `pathlib.Path`.
+It overrides `metadata["ufish_weights"]` or `LocalizationConfig.ufish_weights`
+for this call without changing the supplied metadata or configuration. Omit
+the keyword (or pass `None`) to use the metadata setting or the SunTag default.
+
+For command-line runs, set the same key in
+[localize_ufish_prior.json](localize_ufish_prior.json):
+
+```json
+"ufish_weights": "v1.0-alldata-ufish_c32.onnx"
+```
+
+U-FISH downloads named checkpoints automatically and caches them under
+`~/.ufish/`. Existing local file paths are loaded directly; relative paths are
+resolved from the working directory where you run the command. For example,
+use `"ufish_weights": "/data/models/my-model.onnx"` for a local ONNX model.
+U-FISH inference selects the available hardware automatically.
+
+Changing the model requires a new output directory or removal of
+`centroids.parquet` so detection runs again with the selected weights.
 
 # Metadata and batching
 
@@ -222,7 +319,8 @@ T/C selection and `psf_diagnostics`.
 [localize_ufish_prior.json](localize_ufish_prior.json) sets NA to 1.35 and
 immersion refractive index to 1.4, with emission wavelength 0.515 um, the example
 sigma factors `[0.5, 2.0]` and default batching, diagnostics and ROI settings.
-Image geometry is read from OME-Zarr.
+It explicitly selects the SunTag checkpoint through `ufish_weights`; change
+that key to use another detection model. Image geometry is read from OME-Zarr.
 
 ```powershell
 uv run --locked --extra gpu --extra example python examples/localize_ufish_prior.py spots.ome.zarr --metadata examples/localize_ufish_prior.json --output-dir localizations --export-trackpy

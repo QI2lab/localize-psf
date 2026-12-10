@@ -201,6 +201,7 @@
       "default": "gaussian",
       "enum": [
         "gaussian",
+        "asymmetric_gaussian",
         "tilted_gaussian"
       ],
       "title": "Psf Model",

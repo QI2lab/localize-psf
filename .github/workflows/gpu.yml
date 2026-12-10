@@ -136,3 +136,9 @@ jobs:
         run: >-
           uv run --locked --no-sync pytest -q
           -m "(unit or integration) and gpu and not example and not monte_carlo"
+      - name: Install U-FISH inference dependencies
+        run: uv sync --locked --extra gpu --extra example --group test-cpu
+      - name: Run real CPU and CUDA U-FISH inference integrations
+        run: >-
+          uv run --locked --no-sync pytest -q -m example
+          tests/test_ufish_inference.py tests/test_gaussian_model_selection.py

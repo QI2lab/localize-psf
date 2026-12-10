@@ -7,12 +7,12 @@ so that both the [mcSIM code](https://github.com/QI2lab/mcSIM) and the
 
 ## Installation
 
-In an active Python environment, clone the repository and install:
+Clone the repository and install its locked environment:
 
 ```bash
 git clone https://github.com/QI2lab/localize-psf.git
 cd localize-psf
-uv pip install ".[gpu,example]"
+uv sync --locked --extra gpu --extra example
 ```
 
 ## Usage
@@ -21,7 +21,7 @@ Run batch localization on an OME-Zarr store or OME-TIFF using a JSON
 configuration. The highest resolution is selected automatically:
 
 ```bash
-python -m localize_psf.batch image.ome.zarr --metadata localization.json --output-dir results
+uv run --locked --no-sync python -m localize_psf.batch image.ome.zarr --metadata localization.json --output-dir results
 ```
 
 Start with [localization.json](examples/localization.json), or configure settings

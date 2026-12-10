@@ -4,6 +4,7 @@
   "refractive_index": 1.4,
   "relative_sigma_range": [0.5, 2.0],
   "batch_axes": true,
+  "ufish_weights": "finetune_models/v1.0.1-suntag_model.pth",
   "intensity_threshold": 0.2,
   "exclude_edge_centroids": false,
   "edge_margin_px": 2,

@@ -33,8 +33,13 @@ gpu = [
 example = [
   "yaozarrs[io,write-tensorstore] @ git+https://github.com/imaging-formats/yaozarrs.git@main",
   "ufish @ git+https://github.com/QI2lab/U-FISH.git@12081e34dbcb782d92a49dec20820acc8cabd73f",
-  "torch==2.9.0; sys_platform == 'win32'",
-  "torch; sys_platform != 'win32'",
+  # U-FISH declares onnx (the model format), but leaves the inference runtime to consumers.
+  # Keep the CUDA 12/cuDNN 9 runtime aligned with our CUDA PyTorch distribution.
+  "onnxruntime-gpu[cuda,cudnn]>=1.21,<1.26; sys_platform == 'linux' or sys_platform == 'win32'",
+  "onnxruntime>=1.21,<1.26; sys_platform != 'linux' and sys_platform != 'win32'",
+  # Preserve CUDA 12 compatibility for installers that only use wheel metadata.
+  "torch==2.9.0; sys_platform == 'linux' or sys_platform == 'win32'",
+  "torch; sys_platform != 'linux' and sys_platform != 'win32'",
   "typer>=0.16,<1",
   "pyarrow>=18",
   "pandas",
