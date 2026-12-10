@@ -261,7 +261,7 @@ def open_image(
 def _prepare_data(
     data: np.ndarray | TensorStore, metadata: dict[str, Any]
 ) -> tuple[np.ndarray | TensorStore, tuple[tuple[int, int], ...]]:
-    """Create a TCZYX view and select the volume indices to process.
+    """Create a cropped, zero-origin TCZYX view and select volume indices.
 
     Parameters
     ----------
@@ -269,7 +269,9 @@ def _prepare_data(
         Image with ZYX spatial axes and optional time and channel axes.
     metadata : dict
         Axis order, batching and PSF diagnostic flags, and optional timepoint
-        and channel selectors. Updated in place with the resolved input axes.
+        and channel selectors, plus optional half-open source ZYX crop bounds.
+        Updated in place with the resolved input axes. Physical source geometry
+        is retained; the caller must account for the crop's pixel offset.
 
     Returns
     -------
@@ -324,6 +326,19 @@ def _prepare_data(
         if axis not in axes:
             data, axes = data[None], axis + axes
     data = data.transpose(tuple(axes.index(axis) for axis in "tczyx"))
+    if metadata.get("crop_zyx_px") is not None:
+        bounds = LocalizationConfig.model_validate_json(
+            json.dumps({"crop_zyx_px": metadata["crop_zyx_px"]})
+        ).crop_zyx_px
+        assert bounds is not None
+        crop = np.asarray(bounds).reshape(3, 2)
+        if np.any(crop[:, 1] > data.shape[-3:]):
+            raise ValueError("Batch crop exceeds the input ZYX dimensions")
+        data = data[:, :, *(slice(start, stop) for start, stop in crop)]
+        if not isinstance(data, np.ndarray):
+            import tensorstore as ts
+
+            data = data[ts.d[:].translate_to[0]]
     return data, tuple(product(*selections))
 
 
@@ -461,7 +476,7 @@ def localize_ufish_prior(
     ufish_weights: str | PathLike[str] | None = None,
     model: GaussianModel | None = None,
 ) -> LocalizationResult:
-    """Run shared CUDA detection and bounded fits on full spatial input.
+    """Run shared CUDA detection and bounded fits within the configured crop.
 
     Parameters
     ----------
@@ -470,8 +485,10 @@ def localize_ufish_prior(
         supply axis order and physical geometry; array input requires calibration.
     metadata : Mapping or LocalizationConfig, optional
         Strict version 1 settings or legacy optical metadata. ``batch_axes``
-        selects all T/C indices or explicit selectors. Preview crops do not
-        restrict batch scope; 2D processes each XY plane independently.
+        selects all T/C indices or explicit selectors. ``crop_zyx_px`` restricts
+        detection, tilt calibration and ROI sampling in every selected volume;
+        2D processes each XY plane within its Z limits independently. Preview
+        settings alone do not restrict batch scope.
     output_dir : str or os.PathLike, optional
         Centroid checkpoint directory. Geometry/detector changes invalidate
         existing checkpoints; fitting-only changes reuse their centroids.
@@ -577,6 +594,12 @@ def localize_ufish_prior(
         or np.any(spacing <= 0)
     ):
         raise ValueError("Input calibration requires finite ZYX origins and positive voxel sizes")
+    crop_offset = (
+        np.asarray(metadata["crop_zyx_px"][::2])
+        if metadata.get("crop_zyx_px")
+        else np.zeros(3, int)
+    )
+    volume_origin = origin + crop_offset * spacing
     mode = metadata.get("fit_model", "3d")
     if mode == "3d" and data.shape[2] < 2:
         raise ValueError("3D fitting requires a Z stack; select 2D for an XY image")
@@ -655,6 +678,7 @@ def localize_ufish_prior(
         axes=metadata["axes"],
         voxel_size_zyx_um=spacing.tolist(),
         origin_zyx_um=origin.tolist(),
+        crop_zyx_px=list(metadata["crop_zyx_px"]) if metadata.get("crop_zyx_px") else None,
         ufish_weights=representative.ufish_weights,
         weights_sha256=weights_hash,
         fit_model=mode,
@@ -698,6 +722,7 @@ def localize_ufish_prior(
             previous = json.loads((saved.schema.metadata or {}).get(b"localize_psf", b"{}"))
             completed = {tuple(key) for key in previous.pop("completed_volumes", [])}
             previous.setdefault("exclude_edge_centroids", False)
+            previous.setdefault("crop_zyx_px", None)
             previous.setdefault("collapse_close_priors", False)
             previous.setdefault("prior_merge_optics", None)
             previous.setdefault("edge_margin_px", 1 if previous["exclude_edge_centroids"] else 0)
@@ -724,9 +749,12 @@ def localize_ufish_prior(
             if key in completed:
                 mask = (pc.field("timepoint") == t) & (pc.field("channel") == c)
                 if mode == "2d":
-                    mask = mask & (pc.field("z_px") == key[2])
+                    mask = mask & (pc.field("z_px") == key[2] + int(crop_offset[0]))
                 table = saved.filter(mask)
-                points = np.column_stack([table[axis + "_px"].to_numpy() for axis in "zyx"])
+                points = (
+                    np.column_stack([table[axis + "_px"].to_numpy() for axis in "zyx"])
+                    - crop_offset
+                )
             else:
                 image = np.asarray(data[t, c, key[2] : key[2] + 1] if mode == "2d" else data[t, c])
                 if not np.isfinite(image).all() or (
@@ -743,7 +771,10 @@ def localize_ufish_prior(
                     columns = dict(
                         timepoint=np.full(len(points), t, int),
                         channel=np.full(len(points), c, int),
-                        **{axis + "_px": points[:, i] for i, axis in enumerate("zyx")},
+                        **{
+                            axis + "_px": points[:, i] + crop_offset[i]
+                            for i, axis in enumerate("zyx")
+                        },
                     )
                     saved = pa.concat_tables([saved, pa.table(columns, schema=schema)])
                     completed.add(key)
@@ -758,8 +789,8 @@ def localize_ufish_prior(
         detector.release()
     candidates = np.concatenate(candidates)
     times, channels = np.repeat(np.asarray(inference_keys)[:, :2].T, np.diff(offsets), axis=1)
-    centers = origin + candidates * spacing
-    coords = get_coords(data.shape[-3:], spacing, origin=origin)
+    centers = volume_origin + candidates * spacing
+    coords = get_coords(data.shape[-3:], spacing, origin=volume_origin)
     roi_size = np.asarray(get_roi_size(representative.fit_roi_size_um, spacing, ensure_odd=True))
     if mode == "2d":
         roi_size[0] = 1
@@ -771,7 +802,12 @@ def localize_ufish_prior(
         for key, first, last in zip(inference_keys, offsets[:-1], offsets[1:], strict=True):
             if key[1] != channel or last - first < 3:
                 continue
-            angle = calibrate_tilt(np.asarray(data[key[:2]]), candidates[first:last], config)
+            angle = calibrate_tilt(
+                np.asarray(data[key[:2]]),
+                candidates[first:last],
+                config,
+                origin_zyx_um=tuple(volume_origin),
+            )
             if angle is not None:
                 configs[channel] = config.model_copy(update={"psf_tilt_yz_rad": angle})
                 break
@@ -859,11 +895,11 @@ def localize_ufish_prior(
     result = dict(
         metadata=metadata,
         parameter_names=tuple(fitting_model.parameter_names),
-        candidate_centroids_zyx_px=candidates,
+        candidate_centroids_zyx_px=candidates + crop_offset,
         candidate_centroids_zyx_um=centers,
         candidate_timepoints=times,
         candidate_channels=channels,
-        roi_bounds_zyx=rois,
+        roi_bounds_zyx=rois + np.repeat(crop_offset, 2),
         fit_results=fits,
         volume_results=volumes,
     )
@@ -974,10 +1010,16 @@ def plot_calibration(result: LocalizationResult) -> dict[str, Figure]:
         figure.suptitle("Focus gradient and field curvature")
 
         # Prepare physical coordinates and labels for each surface.
+        image_origin = np.asarray(result["metadata"]["origin_zyx_um"])
+        crop = result["metadata"].get("crop_zyx_px")
+        if crop is not None:
+            image_origin = (
+                image_origin + np.asarray(crop[::2]) * result["metadata"]["voxel_size_zyx_um"]
+            )
         coords = get_coords(
             volume["image_xy"].shape,
             result["metadata"]["voxel_size_zyx_um"][1:],
-            origin=result["metadata"]["origin_zyx_um"][1:],
+            origin=image_origin[1:],
         )
         curve = focus["curvature_parameters"]
         values = [
@@ -1097,13 +1139,17 @@ def read_localizations(
     """Read saved batch fits and geometry without loading images or running CUDA.
 
     ``path`` is a batch output directory or localization Parquet file. Optional
-    zero-based T/C selectors are pushed down to the Parquet reader. Return all
-    accepted records, including nonconverged fits, and their saved metadata.
+    zero-based T/C selectors filter freshly decoded Parquet batches before
+    conversion. Return all accepted records, including nonconverged fits, and
+    their saved metadata.
     The dataframe uses the existing Trackpy convention: ``frame``/``channel``
     indices, ``x/y/z`` in full-image pixels, ``xum/yum/zum`` in micrometers,
     amplitude ``signal`` in original counts, widths/errors in pixels, and
     ``success``/``covariance_valid`` flags. Empty selections retain the columns.
     """
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     source = Path(path).expanduser()
@@ -1123,17 +1169,30 @@ def read_localizations(
             }
         )
     )
-    filters = [
-        (name, "=", value)
+    selectors = [
+        (name, value)
         for name, value in (("candidate_timepoints", timepoint), ("candidate_channels", channel))
         if value is not None
     ]
-    table = pq.read_table(
-        source,
-        columns=[name for name in _TRACKPY_SOURCE_COLUMNS if name in schema.names],
-        filters=filters or None,
+    frames = []
+    # Dataset reads can slice nested fixed-size lists at nonzero offsets, which
+    # crashes Arrow's filtering kernels. Decode independent bounded batches so
+    # T/C selectors and saved acceptance masks operate on offset-zero arrays.
+    with pq.ParquetFile(source) as stored:
+        for batch in stored.iter_batches(
+            batch_size=65_536,
+            columns=[name for name in _TRACKPY_SOURCE_COLUMNS if name in schema.names],
+        ):
+            table = pa.Table.from_batches([batch])
+            for name, value in selectors:
+                table = table.filter(pc.equal(table[name], value))
+            frames.append(to_trackpy_dataframe(table, converged_only=False))
+    features = (
+        pd.concat(frames, ignore_index=True)
+        if frames
+        else to_trackpy_dataframe(schema.empty_table(), converged_only=False)
     )
-    return to_trackpy_dataframe(table, converged_only=False), metadata
+    return features, metadata
 
 
 def save_trackpy(localizations_path: str | PathLike) -> Path:

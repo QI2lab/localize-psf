@@ -47,7 +47,10 @@ def test_ome_tiff_axis_order_channels_units_and_translations(localization, tmp_p
     np.testing.assert_array_equal(data[1, 1], counts[1, :, 1])
 
 
-def test_ome_zarr_highest_resolution_transforms_and_spatial_axis_order(localization, tmp_path):
+@pytest.mark.parametrize("crop", [None, (1, 4, 2, 15, 3, 16)])
+def test_ome_zarr_highest_resolution_transforms_and_spatial_axis_order(
+    localization, tmp_path, crop
+):
     from yaozarrs import DimSpec, v05
     from yaozarrs.write.v05 import write_image
 
@@ -86,10 +89,26 @@ def test_ome_zarr_highest_resolution_transforms_and_spatial_axis_order(localizat
             channel=1,
             schema_version=1,
             psf_diagnostics=False,
+            crop_zyx_px=crop,
         ),
     )
     assert keys == ((0, 0), (0, 1), (1, 0), (1, 1))
-    np.testing.assert_array_equal(np.asarray(data[1, 1]), counts[1, 1].transpose(2, 0, 1))
+    expected = counts[1, 1].transpose(2, 0, 1)
+    if crop is not None:
+        expected = expected[
+            tuple(slice(start, stop) for start, stop in zip(crop[::2], crop[1::2], strict=True))
+        ]
+        assert data.domain.origin == (0, 0, 0, 0, 0)
+    np.testing.assert_array_equal(np.asarray(data[1, 1]), expected)
+
+
+@pytest.mark.parametrize("crop", [(0, 6, 0, 7, 0, 9), (0, 5, 0, 8, 0, 9), (0, 5, 0, 7, 0, 10)])
+def test_batch_crop_must_fit_source_dimensions(localization, crop):
+    with pytest.raises(ValueError, match="Batch crop exceeds"):
+        localization._prepare_data(
+            np.zeros((5, 7, 9), np.float32),
+            dict(axes="zyx", batch_axes=True, psf_diagnostics=False, crop_zyx_px=crop),
+        )
 
 
 @pytest.mark.parametrize("axes", ["tczyx", "tcyxz"])

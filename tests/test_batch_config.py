@@ -12,11 +12,13 @@ pytestmark = pytest.mark.unit
 
 def test_strict_json_roundtrip(tmp_path):
     defaults = LocalizationConfig()
+    assert defaults.crop_zyx_px is None
     assert defaults.ufish_weights == "finetune_models/v1.0.1-suntag_model.pth"
     assert defaults.intensity_threshold == 0.1
     assert defaults.ufish_median_filter and defaults.exclude_edge_centroids
     assert defaults.edge_margin_px == 1
     config = LocalizationConfig(
+        crop_zyx_px=(2, 9, 3, 17, 5, 21),
         blend_3d=False,
         ufish_median_filter=False,
         intensity_threshold=0.75,
@@ -32,6 +34,7 @@ def test_strict_json_roundtrip(tmp_path):
     config.save(path)
     assert LocalizationConfig.load(path) == config
     saved = json.loads(path.read_text())
+    assert saved["crop_zyx_px"] == [2, 9, 3, 17, 5, 21]
     assert saved["fit_parameters"]["cx"]["lower"] is None
     assert "Infinity" not in path.read_text()
     assert not saved["blend_3d"]
@@ -111,6 +114,10 @@ def test_invalid_axis_or_crop(values):
         {"relative_sigma_range": (2, 3)},
         {"numerical_aperture": 2, "refractive_index": 1},
         {"unused_setting": 1},
+        {"crop_zyx_px": (-1, 3, 0, 4, 0, 5)},
+        {"crop_zyx_px": (2, 2, 0, 4, 0, 5)},
+        {"crop_zyx_px": (0, 3, 4, 2, 0, 5)},
+        {"crop_zyx_px": (0, 3, 0, 4, 0)},
     ],
 )
 def test_invalid_configuration(values):
@@ -139,6 +146,8 @@ def test_optical_sigma_interval_cannot_collapse():
         {"schema_version": 1.0},
         {"schema_version": "1"},
         {"batch_axes": "true"},
+        {"crop_zyx_px": [False, 3, 0, 4, 0, 5]},
+        {"crop_zyx_px": [0, 3.0, 0, 4, 0, 5]},
         {"roi_batch_size": 1.5},
         {"blend_3d": 1},
         {"ufish_median_filter": 1},

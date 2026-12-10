@@ -38,6 +38,14 @@
     2.0
   ],
   "batch_axes": true,
+  "crop_zyx_px": [
+    0,
+    25,
+    0,
+    41,
+    0,
+    43
+  ],
   "timepoint": 0,
   "channel": 0,
   "preview": {
