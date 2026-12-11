@@ -11,13 +11,13 @@ import pytest
 
 from localize_psf.config import FitFilters, LocalizationConfig, Parameter, PreviewSettings
 from localize_psf.fit_psf import gaussian3d_psf_model
+from localize_psf.localization_io import prepare_volume
 from localize_psf.localize import get_coords
 from localize_psf.processing import (
     Detector,
     fit_filter_mask,
     fit_spots,
     optical_parameters,
-    prepare_volume,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.gpu, pytest.mark.example]
@@ -133,7 +133,7 @@ def test_preview_batch_parity_and_original_counts(localization, scene):
     finally:
         detector.release()
     preview = fit_spots(image, points, config)
-    batch = localization.localize_ufish_prior(image, config)
+    batch = localization.run_localization(image, config)
     np.testing.assert_allclose(batch["candidate_centroids_zyx_px"], points, atol=1e-7)
     assert np.any(
         batch["candidate_centroids_zyx_px"][:, 1:] > 3
@@ -169,7 +169,7 @@ def test_fit_filters_preview_batch_and_export(localization, scene, tmp_path):
         amplitude_min=float(truth[0] / 2), amplitude_max=float(truth[0] * 2), convergence="pass"
     )
     config = config.model_copy(update={"fit_filters": filters})
-    batch = localization.localize_ufish_prior(image, config)
+    batch = localization.run_localization(image, config)
     fits = batch["fit_results"]
     eligible = (
         fits["success"]
@@ -249,7 +249,7 @@ def test_full_time_channel_scope_and_separate_xy_planes(
             "preview": PreviewSettings(axes="tczyx"),
         }
     )
-    result = localization.localize_ufish_prior(counts, config, tmp_path)
+    result = localization.run_localization(counts, config, tmp_path)
     assert result["candidate_timepoints"].flags.c_contiguous
     assert result["candidate_channels"].flags.c_contiguous
     pairs = set(zip(result["candidate_timepoints"], result["candidate_channels"], strict=True))
@@ -284,13 +284,13 @@ def test_full_time_channel_scope_and_separate_xy_planes(
             np.column_stack([checkpoint[a + "_px"].to_numpy() for a in "zyx"]),
             result["candidate_centroids_zyx_px"],
         )
-        resumed = localization.localize_ufish_prior(counts, config, tmp_path)
+        resumed = localization.run_localization(counts, config, tmp_path)
         np.testing.assert_array_equal(
             resumed["candidate_centroids_zyx_px"], result["candidate_centroids_zyx_px"]
         )
         shifted = tuple(v + (1 if i in (2, 3) else 0) for i, v in enumerate(crop))
         with pytest.raises(ValueError, match="different input or U-FISH settings"):
-            localization.localize_ufish_prior(
+            localization.run_localization(
                 counts, config.model_copy(update={"crop_zyx_px": shifted}), tmp_path
             )
         localization.save_localizations(result, tmp_path)
@@ -309,7 +309,7 @@ def test_full_time_channel_scope_and_separate_xy_planes(
 
 def test_checkpoint_identity_and_fit_only_reuse(localization, scene, tmp_path):
     image, config, _ = scene
-    result = localization.localize_ufish_prior(image, config, tmp_path)
+    result = localization.run_localization(image, config, tmp_path)
     checkpoint = tmp_path / "centroids.parquet"
     before = checkpoint.read_bytes()
     refit_config = config.model_copy(
@@ -321,7 +321,7 @@ def test_checkpoint_identity_and_fit_only_reuse(localization, scene, tmp_path):
             "edge_margin_px": 3,
         }
     )
-    refit = localization.localize_ufish_prior(image, refit_config, tmp_path)
+    refit = localization.run_localization(image, refit_config, tmp_path)
     assert checkpoint.read_bytes() == before
     np.testing.assert_array_equal(
         refit["candidate_centroids_zyx_px"], result["candidate_centroids_zyx_px"]
@@ -343,20 +343,20 @@ def test_checkpoint_identity_and_fit_only_reuse(localization, scene, tmp_path):
         {"voxel_size_zyx_um": (0.3, 0.1, 0.11)},
     ):
         with pytest.raises(ValueError, match="different input or U-FISH settings"):
-            localization.localize_ufish_prior(image, config.model_copy(update=update), tmp_path)
+            localization.run_localization(image, config.model_copy(update=update), tmp_path)
     if config.fit_model == "3d":
         with pytest.raises(ValueError, match="U-FISH settings"):
-            localization.localize_ufish_prior(
+            localization.run_localization(
                 image, config.model_copy(update={"fit_model": "2d"}), tmp_path
             )
     with pytest.raises(ValueError, match="different input"):
-        localization.localize_ufish_prior(image[..., :-1], config, tmp_path)
+        localization.run_localization(image[..., :-1], config, tmp_path)
     import pyarrow.parquet as pq
 
     identity = json.loads(pq.read_schema(checkpoint).metadata[b"localize_psf"])
     assert identity["preprocessing_policy"].endswith("collapse-optical-fwhm-radial-v2")
     assert identity["collapse_close_priors"]
-    assert identity["prior_merge_optics"]["0"] == [
+    assert identity["prior_merge_optics"] == [
         config.numerical_aperture,
         config.wavelength_um,
         config.refractive_index,
@@ -374,11 +374,11 @@ def test_checkpoint_identity_and_fit_only_reuse(localization, scene, tmp_path):
             checkpoint,
         )
         with pytest.raises(ValueError, match="different input or U-FISH settings"):
-            localization.localize_ufish_prior(image, config, tmp_path)
+            localization.run_localization(image, config, tmp_path)
 
     enabled = config.model_copy(update={"exclude_edge_centroids": True})
     filtered_output = tmp_path / "filtered"
-    localization.localize_ufish_prior(image, enabled, filtered_output)
+    localization.run_localization(image, enabled, filtered_output)
     filtered_checkpoint = filtered_output / "centroids.parquet"
     table = pq.read_table(filtered_checkpoint)
     previous = json.loads(table.schema.metadata[b"localize_psf"])
@@ -390,14 +390,14 @@ def test_checkpoint_identity_and_fit_only_reuse(localization, scene, tmp_path):
         filtered_checkpoint,
     )
     with pytest.raises(ValueError, match="different input or U-FISH settings"):
-        localization.localize_ufish_prior(image, enabled, filtered_output)
+        localization.run_localization(image, enabled, filtered_output)
 
 
 def test_empty_cancelled_and_infeasible_shared_fits(localization, scene, tmp_path):
     image, config, truth = scene
     with pytest.raises(ValueError, match="ZYX"):
         Detector().detect(image[0], config)
-    empty = localization.localize_ufish_prior(np.zeros_like(image), config, tmp_path)
+    empty = localization.run_localization(np.zeros_like(image), config, tmp_path)
     assert empty["fit_results"]["fit_params"].shape == (0, 7)
     assert empty["fit_results"]["covariance"].shape == (0, 7, 7)
     localization.save_localizations(empty, tmp_path)
@@ -581,7 +581,7 @@ def test_final_batch_collapse_respects_time_channel_and_plane(localization, scen
     )
     image = image if config.fit_model == "3d" else np.repeat(image, 2, axis=0)
     data = np.broadcast_to(image, (2, 2, *image.shape)).copy()
-    result = localization.localize_ufish_prior(data, config)
+    result = localization.run_localization(data, config)
     fits = result["fit_results"]
     keys = np.column_stack((result["candidate_timepoints"], result["candidate_channels"]))
     if config.fit_model == "2d":
@@ -779,7 +779,7 @@ def test_preview_and_batch_mask_oblique_padding(localization, scene):
     support = y >= 11 + (x // 6 if config.fit_model == "2d" else z // 2)
     image = np.where(support, image, 0).astype(np.float32)
     config = config.model_copy(update={"exclude_edge_centroids": True})
-    batch = localization.localize_ufish_prior(image, config)
+    batch = localization.run_localization(image, config)
     points = batch["candidate_centroids_zyx_px"]
     assert len(points)
     preview = fit_spots(image, points, config)

@@ -96,55 +96,6 @@ def fit_filter_mask(
     return keep
 
 
-def prepare_volume(
-    data: np.ndarray | TensorStore, config: LocalizationConfig
-) -> tuple[np.ndarray, tuple[float, float, float]]:
-    """Read the configured preview crop as original float32 ZYX counts.
-
-    ``data`` is a NumPy array or lazy TensorStore in ``config.preview.axes``
-    order. Preview settings select T/C, crop and, for 2D, one XY plane.
-    Only that selection is materialized; no projection is performed.
-
-    Return the image and its crop-first-voxel ZYX origin in µm, applying the
-    crop offset once. Spacing remains in config. Incompatible selections,
-    geometry or counts raise ValueError; Poisson MLE requires nonnegative counts.
-    """
-    settings = config.preview
-    if len(settings.axes) != data.ndim:
-        raise ValueError("Select an image with an explicit, matching axis order")
-    crop = np.asarray(settings.crop_zyx_px).reshape(3, 2).copy()
-    if config.fit_model == "2d":
-        crop[0] = (settings.z_plane, settings.z_plane + 1) if "z" in settings.axes else (0, 1)
-    elif "z" not in settings.axes or data.shape[settings.axes.index("z")] < 2:
-        raise ValueError("3D fitting requires a Z stack; select 2D for an XY image")
-    indices: list[int | slice] = []
-    for axis, size in zip(settings.axes, data.shape, strict=True):
-        if axis in "tc":
-            index = settings.timepoint if axis == "t" else settings.channel
-            if index >= size:
-                raise ValueError(f"Selected {axis} index is outside the image")
-            indices.append(index)
-        else:
-            start, stop = crop["zyx".index(axis)]
-            if stop > size:
-                raise ValueError(f"Preview crop exceeds the {axis} dimension ({size})")
-            indices.append(slice(int(start), int(stop)))
-    selected = data[tuple(indices)]
-    spatial_axes = "".join(a for a in settings.axes if a not in "tc")
-    selected = selected.transpose(tuple(spatial_axes.index(a) for a in "zyx" if a in spatial_axes))
-    image = np.asarray(selected, dtype=np.float32)
-    if "z" not in spatial_axes:
-        image = image[None]
-    if not np.isfinite(image).all():
-        raise ValueError("Preview data must contain only finite counts")
-    if config.estimator == "MLE" and np.any(image < 0):
-        raise ValueError("Poisson MLE requires nonnegative photon/electron counts")
-    if min(image.shape[1:]) < 3:
-        raise ValueError("Preview must contain at least three pixels along X and Y")
-    origin = np.asarray(config.origin_zyx_um) + crop[:, 0] * config.voxel_size_zyx_um
-    return image, tuple(origin)
-
-
 def data_footprint(image: np.ndarray) -> NDArray[np.bool_]:
     """Infer supported ZYX voxels from hole-filled nonzero axis projections.
 
@@ -501,7 +452,7 @@ def calibrate_tilt(
 
 
 def fit_spots(
-    image: np.ndarray,
+    image: np.ndarray | TensorStore,
     points: NDArray[np.float64],
     config: LocalizationConfig,
     cancelled: Event | None = None,
@@ -511,7 +462,7 @@ def fit_spots(
 ) -> FitResults:
     """Fit crop-local ZYX pixel priors on original image counts with GPUfit.
 
-    ``image`` contains ZYX counts; ``points`` is a finite (N,3) pixel array
+    ``image`` contains ZYX counts (host array or lazy TensorStore); ``points`` is a finite (N,3) pixel array
     inside it. ``config`` supplies spacing in µm, ROI dimensions, parameter
     policies, estimator, solver/batch controls
     and covariance selection. Center policies are µm offsets from each prior,
@@ -529,7 +480,7 @@ def fit_spots(
     Fitted positions and widths use µm. 2D requires one XY plane and fixes cz to
     that plane's physical Z and sz to 1 µm. Symmetric 2D fits a shared sxy;
     asymmetric 2D fits independent sx and sy using the shared sxy policy.
-    CUDA workspaces are reused between fit batches.
+    Host/lazy ROI reads feed CUDA fits without copying the full image to the GPU.
 
     ``cancelled`` is an optional Event checked between batches; cancellation
     raises CancelledError. ``progress`` optionally receives each batch's status
@@ -562,7 +513,7 @@ def fit_spots(
     model = gaussian_model(config)
     if not len(points):
         empty = np.empty((0, 0))
-        return fit_packed_rois(
+        result = fit_packed_rois(
             empty,
             (empty,) * 3,
             np.empty(0, int),
@@ -571,6 +522,10 @@ def fit_spots(
             np.empty(0, bool),
             model=model,
         )
+        result["roi_bounds_zyx"] = np.empty((0, 6), dtype=int)
+        result["collapse_distance_zyx_um"] = None
+        result["psf_tilt_yz_rad"] = config.psf_tilt_yz_rad
+        return result
     spacing = config.voxel_size_zyx_um
     origin = config.origin_zyx_um if origin_zyx_um is None else origin_zyx_um
     roi_size = np.asarray(get_roi_size(config.fit_roi_size_um, spacing, ensure_odd=True))
@@ -578,13 +533,10 @@ def fit_spots(
         if image.shape[0] != 1:
             raise ValueError("2D fitting requires a single XY plane")
         roi_size[0] = 1
-    footprint = cp.asarray(data_footprint(image))
-    image = cp.asarray(image)
-    coords = get_coords(image.shape, spacing, origin=origin, use_gpu=True)
-    centers = cp.asarray(origin) + cp.asarray(points) * cp.asarray(spacing)
-    rois = get_centered_rois(
-        cp.rint(cp.asarray(points)).astype(int), roi_size, [0, 0, 0], image.shape
-    )
+    footprint = data_footprint(np.asarray(image))
+    coords = get_coords(image.shape, spacing, origin=origin)
+    centers = np.asarray(origin) + points * spacing
+    rois = get_centered_rois(np.rint(points).astype(int), roi_size, [0, 0, 0], image.shape)
     complete = None
     try:
         for start in range(0, len(points), config.roi_batch_size):
@@ -610,6 +562,7 @@ def fit_spots(
         if config.collapse_close_priors
         else None
     )
+    complete["roi_bounds_zyx"] = rois
     complete["collapse_distance_zyx_um"] = distances
     complete["psf_tilt_yz_rad"] = config.psf_tilt_yz_rad
     complete["filter_pass"] = fit_filter_mask(

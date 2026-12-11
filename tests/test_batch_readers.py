@@ -3,6 +3,8 @@
 import numpy as np
 import pytest
 
+from localize_psf.localize import prepare_rois
+
 pytestmark = [pytest.mark.integration, pytest.mark.cpu, pytest.mark.example]
 
 
@@ -149,7 +151,7 @@ def test_lazy_roi_reads_skip_unselected_chunks(
     assert isinstance(data, ts.TensorStore)
     rois = np.array(roi_bounds)
     coords = localization.get_coords(shape[-3:], (0.2, 0.1, 0.15), origin=(-4, 2, -3))
-    values, coordinates, sizes = localization.prepare_rois(data[timepoint, channel], coords, rois)
+    values, coordinates, sizes = prepare_rois(data[timepoint, channel], coords, rois)
     expected = counts.transpose(tuple(axes.index(a) for a in "tczyx"))
     for i, roi in enumerate(rois):
         region = tuple(slice(int(start), int(stop)) for start, stop in roi.reshape(3, 2))

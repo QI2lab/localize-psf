@@ -1,26 +1,6 @@
-"""Compatibility entry point for the packaged U-FISH localization workflow."""
+"""Run the packaged localization batch command from the examples directory."""
 
-from localize_psf.workflow import (
-    LocalizationResult,
-    app,
-    cli,
-    localize_ufish_prior,
-    plot_calibration,
-    save_localizations,
-    save_trackpy,
-    to_trackpy_dataframe,
-)
-
-__all__ = [
-    "LocalizationResult",
-    "app",
-    "cli",
-    "localize_ufish_prior",
-    "plot_calibration",
-    "save_localizations",
-    "save_trackpy",
-    "to_trackpy_dataframe",
-]
+from localize_psf.batch import app
 
 if __name__ == "__main__":
     app()

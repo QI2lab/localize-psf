@@ -6,12 +6,16 @@ from io import StringIO
 import numpy as np
 import pytest
 
+from localize_psf.config import LocalizationConfig, Parameter, PreviewSettings
+from localize_psf.fit_psf import gaussian3d_psf_model
+from localize_psf.optical_bounds import gaussian_width_bounds
+from localize_psf.psf_analysis import analyze_psf
+
 pytestmark = [pytest.mark.gpu, pytest.mark.integration, pytest.mark.example]
 
 
 def test_localization_and_cli(localization, tmp_path):
     import pyarrow.parquet as pq
-    import tifffile
     from typer.testing import CliRunner
     from ufish.utils.log import logger
     from yaozarrs import DimSpec, v05
@@ -19,7 +23,7 @@ def test_localization_and_cli(localization, tmp_path):
 
     spacing, origin, shape = (0.2, 0.1, 0.1), (-4, 2, -3), (41, 51, 61)
     coords = localization.get_coords(shape, spacing, origin=origin)
-    model = localization.gaussian3d_psf_model()
+    model = gaussian3d_psf_model()
     centers = (
         np.asarray(origin)
         + np.array([[20, 16, 16], [21, 34, 40], [18, 35, 18], [22, 15, 42], [1, 1, 1]]) * spacing
@@ -31,18 +35,33 @@ def test_localization_and_cli(localization, tmp_path):
     data = np.random.default_rng(18).poisson(np.stack([image * i for i in (100, 125, 150, 175)]))
     data = data.reshape(2, 2, *shape)
     data[1, 0] = 0
-    optics = dict(
-        numerical_aperture=1.3,
-        wavelength_um={0: 0.6, 1: 0.65},
-        refractive_index=1.4,
+    widths = gaussian_width_bounds(
+        1.3,
+        0.6,
+        1.4,
+        spacing,
         relative_sigma_range=(0.5, 2),
+        sampling_floor_pixels=0,
+        use_gpu=False,
     )
-    settings = dict(
-        optics,
+    policies = dict(LocalizationConfig().fit_parameters)
+    for name, axis in (("sxy", 1), ("sz", 0)):
+        policies[name] = Parameter(
+            lower=float(widths["lower_sigma_zyx_um"][axis]),
+            upper=float(widths["upper_sigma_zyx_um"][axis]),
+            initial=float(widths["nominal_sigma_zyx_um"][axis]),
+        )
+    settings = LocalizationConfig(
+        numerical_aperture=1.3,
+        wavelength_um=0.6,
+        refractive_index=1.4,
         intensity_threshold=0.5,
         voxel_size_zyx_um=spacing,
         origin_zyx_um=origin,
         fit_roi_size_um=(1.4, 1, 1),
+        fit_parameters=policies,
+        return_covariance=True,
+        preview=PreviewSettings(axes="tczyx"),
     )
     directory = tmp_path / "localizations"
     checkpoint = directory / "centroids.parquet"
@@ -50,9 +69,9 @@ def test_localization_and_cli(localization, tmp_path):
     logger.enable("ufish")
     sink = logger.add(logs, filter="ufish")
     try:
-        localization.localize_ufish_prior(
+        localization.run_localization(
             data,
-            dict(settings, batch_axes=False, timepoint=0, channel=0),
+            settings.model_copy(update={"batch_axes": False, "timepoint": 0, "channel": 0}),
             output_dir=directory,
         )
     finally:
@@ -63,7 +82,7 @@ def test_localization_and_cli(localization, tmp_path):
     assert json.loads(partial.schema.metadata[b"localize_psf"])["completed_volumes"] == [
         [0, 0],
     ]
-    result = localization.localize_ufish_prior(data, settings, output_dir=directory)
+    result = localization.run_localization(data, settings, output_dir=directory)
     assert result["fit_results"]["covariance_backend"] == "cuda"
     np.testing.assert_array_equal(
         result["fit_results"]["candidate_ids"], np.arange(len(result["candidate_channels"]))
@@ -84,9 +103,9 @@ def test_localization_and_cli(localization, tmp_path):
         assert (
             np.linalg.norm(fitted[:, None] - centers[None, :-1], axis=-1).min(axis=0) < 0.05
         ).all()
-        bounds = localization.gaussian_width_bounds(
+        bounds = gaussian_width_bounds(
             1.3,
-            optics["wavelength_um"][key[1]],
+            settings.wavelength_um,
             1.4,
             spacing,
             relative_sigma_range=(0.5, 2),
@@ -105,31 +124,36 @@ def test_localization_and_cli(localization, tmp_path):
         result["candidate_centroids_zyx_px"],
     )
     before = checkpoint.read_bytes()
-    refit = localization.localize_ufish_prior(
-        data, dict(settings, fit_roi_size_um=(1.8, 1.2, 1.2)), output_dir=directory
+    refit = localization.run_localization(
+        data, settings.model_copy(update={"fit_roi_size_um": (1.8, 1.2, 1.2)}), output_dir=directory
     )
     assert checkpoint.read_bytes() == before
     np.testing.assert_array_equal(
         refit["candidate_centroids_zyx_px"], result["candidate_centroids_zyx_px"]
     )
     assert not np.array_equal(refit["roi_bounds_zyx"], result["roi_bounds_zyx"])
-    permissive = localization.localize_ufish_prior(
-        data[0, 0], dict(settings, intensity_threshold=0.0)
+    permissive = localization.run_localization(
+        data[0, 0],
+        settings.model_copy(
+            update={"intensity_threshold": 0.0, "preview": PreviewSettings(axes="zyx")}
+        ),
     )
     ids = result["volume_results"][(0, 0)]["candidate_ids"]
     assert set(map(tuple, result["candidate_centroids_zyx_px"][ids])) <= set(
         map(tuple, permissive["candidate_centroids_zyx_px"])
     )
     with pytest.raises(ValueError, match="different input"):
-        localization.localize_ufish_prior(data[..., :-1], settings, output_dir=directory)
+        localization.run_localization(data[..., :-1], settings, output_dir=directory)
     with pytest.raises(ValueError, match="U-FISH settings"):
-        localization.localize_ufish_prior(
-            data, dict(settings, intensity_threshold=0.0), output_dir=directory
+        localization.run_localization(
+            data, settings.model_copy(update={"intensity_threshold": 0.0}), output_dir=directory
         )
     with pytest.raises(ValueError, match="U-FISH settings"):
-        localization.localize_ufish_prior(
+        localization.run_localization(
             data,
-            dict(settings, batch_axes=False, channel=1, timepoint=0, wavelength_um=0.7),
+            settings.model_copy(
+                update={"batch_axes": False, "channel": 1, "timepoint": 0, "wavelength_um": 0.7}
+            ),
             output_dir=directory,
         )
 
@@ -158,20 +182,7 @@ def test_localization_and_cli(localization, tmp_path):
     write_bioformats2raw(
         path, {"0": (v05.Image(multiscales=[scale]), [data[0]])}, writer="tensorstore"
     )
-    metadata.write_text(
-        json.dumps(
-            dict(
-                optics,
-                intensity_threshold=0.5,
-                batch_axes=False,
-                channel=1,
-                psf_diagnostics=True,
-                fit_roi_size_um=[1.4, 1, 1],
-                psf_roi_size_px=[6, 10, 10],
-            )
-        ),
-        encoding="utf-8",
-    )
+    settings.model_copy(update={"batch_axes": False, "channel": 1}).save(metadata)
     arguments = [
         str(path),
         "--metadata",
@@ -183,16 +194,14 @@ def test_localization_and_cli(localization, tmp_path):
     open_figures = localization.plt.get_fignums()
     cli = CliRunner().invoke(localization.app, arguments)
     assert cli.exit_code == 0, (cli.output, cli.exception)
-    assert "U-FISH inference" in cli.output and "Gaussian fitting" in cli.output
+    assert "U-FISH inference" in cli.output and "Converged" in cli.output
     assert localization.plt.get_fignums() == open_figures
     saved = pq.read_table(output / "localizations.parquet")
     assert "covariance" in saved.column_names
     summary = json.loads(saved.schema.metadata[b"localize_psf"])
     assert set(summary["volumes"]) == {"t0_c1"}
-    assert not summary["metadata"]["batch_axes"] and summary["metadata"]["psf_diagnostics"]
+    assert not summary["metadata"]["batch_axes"]
     assert summary["metadata"]["fit_roi_size_um"] == [1.4, 1, 1]
-    assert summary["metadata"]["psf_roi_size_px"] == [7, 11, 11]
-    assert summary["volumes"]["t0_c1"]["focus"]["available"]
     trackpy = pq.read_table(output / "trackpy.parquet").to_pandas()
     success = np.asarray(saved["success"])
     parameters = np.asarray(saved["fit_params"].to_pylist())[success]
@@ -203,17 +212,21 @@ def test_localization_and_cli(localization, tmp_path):
         "centroids.parquet",
         "localizations.parquet",
         "trackpy.parquet",
-        "psf.tif",
-        "focus_gradient_and_field_curvature.png",
     }
-    with tifffile.TiffFile(output / "psf.tif") as psf:
-        assert psf.series[0].axes == "ZYX" and psf.asarray().shape == (7, 11, 11)
-        assert psf.imagej_metadata["unit"] == "um" and psf.imagej_metadata["spacing"] == spacing[0]
-        np.testing.assert_allclose(np.nanmax(psf.asarray()[3]), 1)
 
-    empty = localization.localize_ufish_prior(
+    selected = localization.run_localization(
+        data[0, 1], settings.model_copy(update={"preview": PreviewSettings(axes="zyx")})
+    )
+    diagnostics = analyze_psf(
+        data[0, 1], selected["fit_results"], settings, roi_size_zyx_px=(6, 10, 10)
+    )
+    volume = diagnostics["volume_results"][0, 0]
+    assert volume["focus"]["available"]
+    assert volume["average_psf"].shape == (7, 11, 11)
+
+    empty = localization.run_localization(
         np.zeros(shape),
-        dict(optics, intensity_threshold=0.5, voxel_size_zyx_um=spacing, origin_zyx_um=origin),
+        settings.model_copy(update={"preview": PreviewSettings(axes="zyx")}),
     )
     assert empty["candidate_centroids_zyx_px"].shape == (0, 3)
     assert empty["fit_results"]["fit_params"].shape == (0, 7)

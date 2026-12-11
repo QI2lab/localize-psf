@@ -1,14 +1,112 @@
 {
+  "schema_version": 1,
+  "input_uri": "",
+  "source_layer": "",
+  "fit_model": "3d",
+  "psf_model": "gaussian",
+  "psf_tilt_yz_rad": null,
+  "blend_3d": true,
+  "ufish_median_filter": true,
+  "intensity_threshold": 0.2,
+  "collapse_close_priors": true,
+  "exclude_edge_centroids": false,
+  "edge_margin_px": 2,
+  "ufish_weights": "finetune_models/v1.0.1-suntag_model.pth",
+  "inference_batch_size": 32,
+  "fit_roi_size_um": [
+    3.0,
+    1.5,
+    1.5
+  ],
+  "voxel_size_zyx_um": [
+    0.2,
+    0.1,
+    0.1
+  ],
+  "origin_zyx_um": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "estimator": "MLE",
+  "max_number_iterations": 200,
+  "tolerance": 1e-6,
+  "roi_batch_size": 32,
+  "return_covariance": false,
+  "fit_filters": {
+    "amplitude_min": null,
+    "amplitude_max": null,
+    "covariance": "all",
+    "convergence": "all"
+  },
   "numerical_aperture": 1.35,
   "wavelength_um": 0.515,
   "refractive_index": 1.4,
-  "relative_sigma_range": [0.5, 2.0],
+  "relative_sigma_range": [
+    0.5,
+    2.0
+  ],
   "batch_axes": true,
-  "ufish_weights": "finetune_models/v1.0.1-suntag_model.pth",
-  "intensity_threshold": 0.2,
-  "exclude_edge_centroids": false,
-  "edge_margin_px": 2,
-  "psf_diagnostics": false,
-  "fit_roi_size_um": [3.0, 1.5, 1.5],
-  "psf_roi_size_px": [11, 21, 21]
+  "crop_zyx_px": null,
+  "timepoint": 0,
+  "channel": 0,
+  "preview": {
+    "axes": "zyx",
+    "timepoint": 0,
+    "channel": 0,
+    "z_plane": 0,
+    "crop_zyx_px": [
+      0,
+      41,
+      0,
+      128,
+      0,
+      128
+    ]
+  },
+  "fit_parameters": {
+    "amp": {
+      "lower": 0.0,
+      "upper": null,
+      "initial": null,
+      "fixed": false
+    },
+    "cx": {
+      "lower": null,
+      "upper": null,
+      "initial": null,
+      "fixed": false
+    },
+    "cy": {
+      "lower": null,
+      "upper": null,
+      "initial": null,
+      "fixed": false
+    },
+    "cz": {
+      "lower": null,
+      "upper": null,
+      "initial": null,
+      "fixed": false
+    },
+    "sxy": {
+      "lower": 0.08,
+      "upper": 0.65,
+      "initial": 0.15,
+      "fixed": false
+    },
+    "sz": {
+      "lower": 0.12,
+      "upper": 0.65,
+      "initial": 0.35,
+      "fixed": false
+    },
+    "bg": {
+      "lower": 0.0,
+      "upper": null,
+      "initial": null,
+      "fixed": false
+    }
+  },
+  "provenance": {}
 }

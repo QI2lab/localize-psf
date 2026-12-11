@@ -5,25 +5,27 @@ import json
 import numpy as np
 import pytest
 
+from localize_psf.config import LocalizationConfig, PreviewSettings
+from localize_psf.localize import prepare_rois
+from localize_psf.psf_analysis import _focus_diagnostics
+
 pytestmark = [pytest.mark.cpu, pytest.mark.example]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "axes,selection,missing",
+    "axes,selection,message",
     [
-        ("tzyx", {}, "timepoint"),
-        ("czyx", {}, "channel"),
-        ("tczyx", {"timepoint": 0}, "channel"),
-        ("tczyx", {"channel": 0}, "timepoint"),
+        ("tzyx", {"channel": 1}, "nonzero channel"),
+        ("czyx", {"timepoint": 1}, "nonzero timepoint"),
+        ("tczyx", {"timepoint": 2}, "outside the input"),
+        ("tczyx", {"channel": 2}, "outside the input"),
     ],
 )
-def test_selection_requires_present_axes(localization, axes, selection, missing):
-    with pytest.raises(ValueError, match=f"explicit {missing}"):
-        localization.localize_ufish_prior(
-            np.ones((1,) * (len(axes) - 3) + (7, 9, 11)),
-            dict(axes=axes, voxel_size_zyx_um=(1, 1, 1), batch_axes=False, **selection),
-        )
+def test_selection_requires_present_axes(localization, axes, selection, message):
+    config = LocalizationConfig(batch_axes=False, preview=PreviewSettings(axes=axes), **selection)
+    with pytest.raises(ValueError, match=message):
+        localization.run_localization(np.ones((1,) * (len(axes) - 3) + (7, 9, 11)), config)
 
 
 @pytest.mark.unit
@@ -49,11 +51,11 @@ def test_array_selection_and_metadata(localization):
 def test_focus_surface(localization):
     x, y = np.random.default_rng(18).uniform(-4, 4, (2, 20))
     z = 2 + 0.03 * x - 0.04 * y  # Simulated focus plane.
-    result = localization._focus_diagnostics(np.column_stack((z, y, x)))
+    result = _focus_diagnostics(np.column_stack((z, y, x)))
     np.testing.assert_allclose(result["plane_parameters"], [2, 0.03, -0.04], atol=1e-12)
     np.testing.assert_allclose(result["gradient_magnitude"], 0.05)
     np.testing.assert_allclose(result["residual_after_curvature_um"], 0, atol=1e-12)
-    assert not localization._focus_diagnostics(np.zeros((2, 3)))["available"]
+    assert not _focus_diagnostics(np.zeros((2, 3)))["available"]
 
 
 @pytest.mark.unit
@@ -69,19 +71,16 @@ def test_optical_inputs_are_required(localization, missing):
     )
     optics[missing] = None
     with pytest.raises(ValueError, match=missing):
-        localization.localize_ufish_prior(
-            np.ones((7, 9, 11)), dict(optics, voxel_size_zyx_um=(0.3, 0.1, 0.1))
+        localization.run_localization(
+            np.ones((7, 9, 11)), dict(optics, schema_version=1, voxel_size_zyx_um=(0.3, 0.1, 0.1))
         )
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("selection", [{}, {"batch_axes": False, "timepoint": 0}])
-def test_timelapse_psf_diagnostics_are_rejected(localization, selection):
-    with pytest.raises(ValueError, match="time-lapse"):
-        localization.localize_ufish_prior(
-            np.ones((2, 7, 9, 11)),
-            dict(axes="tzyx", voxel_size_zyx_um=(0.3, 0.1, 0.1), psf_diagnostics=True, **selection),
-        )
+@pytest.mark.parametrize("metadata", [{}, {"psf_diagnostics": True}])
+def test_unversioned_settings_are_rejected(localization, metadata):
+    with pytest.raises(ValueError, match="LocalizationConfig or exported JSON"):
+        localization.run_localization(np.ones((7, 9, 11)), metadata)
 
 
 @pytest.mark.integration
@@ -91,7 +90,7 @@ def test_selected_volume_roi_packing(localization, timepoint, channel):
     data = np.arange(2 * 2 * 7 * 9 * 11, dtype=np.uint16).reshape(2, 2, 7, 9, 11)
     coords = localization.get_coords(data.shape[-3:], (0.3, 0.2, 0.1), origin=(-4, 2, -3))
     rois = np.array([[0, 2, 0, 3, 0, 4], [2, 7, 4, 9, 6, 11]])
-    values, coordinates, counts = localization.prepare_rois(data[timepoint, channel], coords, rois)
+    values, coordinates, counts = prepare_rois(data[timepoint, channel], coords, rois)
     for i, roi in enumerate(rois):
         selected = tuple(slice(start, stop) for start, stop in roi.reshape(3, 2))
         expected = data[timepoint, channel][selected].ravel()
@@ -164,7 +163,7 @@ def test_tensorstore_metadata_and_cli_selection(localization, tmp_path, version,
         writer.write_image(path, image, [counts, coarse], writer="tensorstore")
     metadata = tmp_path / "metadata.json"
     metadata.write_text(
-        json.dumps(dict(batch_axes=False, timepoint=1, psf_diagnostics=False)),
+        json.dumps(dict(schema_version=1, batch_axes=False, timepoint=1, channel=2)),
         encoding="utf-8",
     )
     app, runner = localization.app, CliRunner()
@@ -174,7 +173,7 @@ def test_tensorstore_metadata_and_cli_selection(localization, tmp_path, version,
     if series_count == 2:
         assert result.exit_code == 2 and "pass an image group path" in result.output
         return
-    assert result.exit_code == 2 and "explicit channel" in result.output
+    assert result.exit_code == 2 and "Selected channel is outside" in result.output
     assert not (tmp_path / "result").exists()
     group = open_group(str(path / "0" if series_count else path))
     stored = convert_version(group.ome_metadata(), "0.5").multiscales[0]

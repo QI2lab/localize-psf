@@ -28,6 +28,21 @@ Start with [localization.json](examples/localization.json), or configure setting
 interactively with [napari-localize-psf](https://github.com/QI2lab/napari-localize-psf).
 Localizations are saved as Parquet files in the output directory.
 
+For numerical data, pass an array and parameters directly to core:
+
+```python
+from localize_psf.config import LocalizationConfig
+from localize_psf.workflow import localize_ufish_prior
+
+result = localize_ufish_prior(image, LocalizationConfig(), model="3d")
+parameters = result["fit_params"]
+```
+
+The plugin handles image selection, controls and visualization. U-FISH,
+candidate batching, Gaussian fitting and uncertainty calculations run here.
+See the [U-FISH example](examples/localize_ufish_prior.md) for model names,
+calibration and the separate file/JSON adapter.
+
 # Examples
 Scripts illustrating example usage of localize-psf are available in [examples](examples).
 Associated data necessary to run some of these examples can be downloaded from [Zenodo](https://doi.org/10.5281/zenodo.10022862).

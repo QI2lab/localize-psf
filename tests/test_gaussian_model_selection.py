@@ -13,6 +13,7 @@ from localize_psf.fit_psf import (
 )
 from localize_psf.localize import get_coords
 from localize_psf.processing import fit_spots, gaussian_model
+from localize_psf.workflow import fit_candidates, localize_ufish_prior
 
 
 @pytest.mark.cpu
@@ -52,7 +53,7 @@ def test_incompatible_gaussian_dimensions_are_rejected(dimensions, psf):
 @pytest.mark.parametrize("model", ["unknown", "2d", 7])
 def test_invalid_programmatic_model_is_rejected_before_opening_input(localization, model):
     with pytest.raises(ValueError, match="model must be one of"):
-        localization.localize_ufish_prior("unopened-image.ome.zarr", model=model)
+        localization.run_localization("unopened-image.ome.zarr", model=model)
 
 
 @pytest.fixture(params=["2d_symmetric", "2d_asymmetric", "3d", "3d_tilted"])
@@ -119,7 +120,35 @@ def test_native_gaussian_models_recover_physical_parameters(gaussian_scene):
 @pytest.mark.gpu
 @pytest.mark.integration
 @pytest.mark.example
-@pytest.mark.parametrize("metadata_kind", ["legacy", "versioned", "config"])
+def test_numeric_pipeline_preserves_candidate_order_across_volumes(gaussian_scene):
+    _, image, _, config, truth = gaussian_scene
+    data = np.broadcast_to(image, (2, 2, *image.shape))
+    result = localize_ufish_prior(data, config)
+    assert result["fit_params"].shape[1] == len(truth)
+    assert set(zip(result["candidate_timepoints"], result["candidate_channels"], strict=True)) == {
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+    }
+    order = np.arange(len(result["fit_params"]))[::-1]
+    refit = fit_candidates(
+        data,
+        result["candidate_centroids_zyx_px"][order],
+        config,
+        timepoints=result["candidate_timepoints"][order],
+        channels=result["candidate_channels"][order],
+    )
+    np.testing.assert_allclose(
+        refit["fit_params"], result["fit_params"][order], atol=0.003, rtol=0.002
+    )
+    np.testing.assert_array_equal(refit["candidate_ids"], np.arange(len(order)))
+
+
+@pytest.mark.gpu
+@pytest.mark.integration
+@pytest.mark.example
+@pytest.mark.parametrize("metadata_kind", ["versioned", "config"])
 def test_programmatic_gaussian_selection_and_exports(
     localization, gaussian_scene, tmp_path, metadata_kind
 ):
@@ -128,10 +157,8 @@ def test_programmatic_gaussian_selection_and_exports(
     selection, image, _, config, truth = gaussian_scene
     baseline = config.model_copy(update={"fit_model": "3d", "psf_model": "gaussian"})
     metadata = baseline if metadata_kind == "config" else baseline.model_dump(mode="json")
-    if metadata_kind == "legacy":
-        metadata.pop("schema_version")
     original = baseline.model_dump(mode="json") if metadata_kind == "config" else dict(metadata)
-    result = localization.localize_ufish_prior(image, metadata, tmp_path, model=selection)
+    result = localization.run_localization(image, metadata, tmp_path, model=selection)
     assert result["metadata"]["fit_model"] == config.fit_model
     assert result["metadata"]["psf_model"] == config.psf_model
     unchanged = metadata.model_dump(mode="json") if metadata_kind == "config" else metadata
@@ -175,9 +202,9 @@ def test_switching_2d_symmetry_reuses_centroid_checkpoint(localization, tmp_path
     config = LocalizationConfig(
         voxel_size_zyx_um=spacing, ufish_median_filter=False, exclude_edge_centroids=False
     )
-    symmetric = localization.localize_ufish_prior(image, config, tmp_path, model="2d_symmetric")
+    symmetric = localization.run_localization(image, config, tmp_path, model="2d_symmetric")
     before = (tmp_path / "centroids.parquet").read_bytes()
-    asymmetric = localization.localize_ufish_prior(image, config, tmp_path, model="2d_asymmetric")
+    asymmetric = localization.run_localization(image, config, tmp_path, model="2d_asymmetric")
     assert (tmp_path / "centroids.parquet").read_bytes() == before
     assert symmetric["fit_results"]["fit_params"].shape[1] == 7
     assert asymmetric["fit_results"]["fit_params"].shape[1] == 8

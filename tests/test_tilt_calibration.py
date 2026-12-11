@@ -9,6 +9,7 @@ from localize_psf.config import FitFilters, LocalizationConfig
 from localize_psf.fit_psf import gaussian3d_asymmetric_rotated_pixelated
 from localize_psf.localize import filter_nearby_peaks, get_coords
 from localize_psf.processing import Detector, calibrate_tilt, fit_spots, gaussian_model
+from localize_psf.psf_analysis import analyze_psf
 
 
 @pytest.mark.unit
@@ -105,12 +106,12 @@ def test_tilted_preview_batch_export_and_reader_share_the_calibration(
     assert len(points) >= 3
     preview = fit_spots(image, points, config)
     resolved = config.model_copy(update={"psf_tilt_yz_rad": preview["psf_tilt_yz_rad"]})
-    batch = localization.localize_ufish_prior(image, resolved)
+    batch = localization.run_localization(image, resolved)
     np.testing.assert_allclose(
         batch["fit_results"]["fit_params"], preview["fit_params"], atol=1e-4, rtol=1e-4
     )
     assert batch["metadata"]["psf_tilt_yz_rad"] == resolved.psf_tilt_yz_rad
-    auto = localization.localize_ufish_prior(image, config)
+    auto = localization.run_localization(image, config)
     assert auto["metadata"]["psf_tilt_yz_rad"] == pytest.approx(truth, abs=0.04)
     localization.save_localizations(batch, tmp_path, export_trackpy=True)
     saved = pq.read_table(tmp_path / "localizations.parquet")
@@ -122,7 +123,7 @@ def test_tilted_preview_batch_export_and_reader_share_the_calibration(
     np.testing.assert_allclose(rows["zum"], np.asarray(saved["fit_params"].to_pylist())[:, 3])
     assert np.isfinite(rows[["size_x", "size_y", "size_z"]]).all().all()
     assert len(pq.read_table(tmp_path / "trackpy.parquet")) == int(rows.success.sum())
-    analysis = localization.analyze_psf(image, batch["fit_results"], resolved)
+    analysis = analyze_psf(image, batch["fit_results"], resolved)
     assert analysis["volume_results"][0, 0]["average_psf"].shape == (11, 21, 21)
 
 
@@ -137,7 +138,7 @@ def test_tilted_batch_crop_retains_source_coordinates(localization, tilted_scene
     outside[3:28, 5:75, 6:74] = False
     image[outside] = np.nan
     config = config.model_copy(update={"crop_zyx_px": crop})
-    result = localization.localize_ufish_prior(image, config)
+    result = localization.run_localization(image, config)
     assert result["metadata"]["psf_tilt_yz_rad"] is not None
     assert len(result["candidate_centroids_zyx_px"]) >= 3
     np.testing.assert_array_equal(result["metadata"]["origin_zyx_um"], config.origin_zyx_um)
@@ -178,8 +179,8 @@ def test_rotated_parameter_export_uses_world_axis_widths_without_cuda():
     import pyarrow as pa
 
     from localize_psf.batch_fitting import fit_rois
+    from localize_psf.localization_io import to_trackpy_dataframe
     from localize_psf.localize import prepare_rois
-    from localize_psf.workflow import to_trackpy_dataframe
 
     spacing, origin = (0.2, 0.1, 0.1), (-1.6, 3.0, -2.0)
     shape = (17, 31, 25)

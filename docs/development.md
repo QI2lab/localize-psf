@@ -236,8 +236,8 @@ policy. Asymmetric Gaussian configuration requires `fit_model="2d"`.
 
 Python callers can pass `model="2d_symmetric"`, `"2d_asymmetric"`, `"3d"`,
 or `"3d_tilted"` to `localize_ufish_prior` to override the two configuration
-fields for one call. The override is validated and saved in result metadata;
-the supplied mapping/configuration is not modified. Each result includes its
+fields for one call. The override is validated and returned as `result["config"]`;
+the supplied configuration is not modified. Each result includes its
 native `parameter_names`: 7 values for symmetric 2D/3D, 8 for asymmetric 2D,
 and 11 for tilted 3D. Parquet and Trackpy preserve the separate X/Y widths.
 
@@ -254,6 +254,27 @@ copy a quoted terminal command using their own installed interpreter. They do
 not launch or manage a batch process. The example script retains its CLI and
 exports through the packaged workflow. Upstream tests call the production
 adapters directly; plugin UI tests stay in the plugin repository.
+
+## Core and adapter boundary
+
+`workflow.localize_ufish_prior(data, config)` is a numerical pipeline: batched
+U-FISH detection followed by localization of its candidates. It accepts arrays
+or TensorStore with YX/ZYX/TCZYX axes and one `LocalizationConfig`, and returns
+flat fit arrays. `detect_candidates` and `fit_candidates` expose the two stages.
+The pipeline delegates to the same `processing.Detector` and `fit_spots` used
+by previews. Fit policies, Gaussian models, tilt calibration and uncertainty
+calculations are implemented only in core.
+
+The plugin selects data, collects parameters, calls core, and visualizes the
+returned arrays. It contains no fitting implementation. File readers, exported
+JSON, source selection/cropping, checkpointing, tables and plotting live in
+`localization_io`; the terminal entry point is `batch`. PSF averaging and focus
+analysis are numerical functions in `psf_analysis`.
+
+`localization_io.run_localization` accepts a `LocalizationConfig` or its version
+1 exported JSON. Unversioned metadata dictionaries are unsupported. A batch
+configuration uses one wavelength and fit policy for its selected channels;
+run separate configurations for different optical parameters.
 
 ## Model execution
 

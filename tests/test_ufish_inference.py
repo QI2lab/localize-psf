@@ -100,7 +100,7 @@ detector.release()
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("metadata_kind", ["legacy", "versioned", "config"])
+@pytest.mark.parametrize("metadata_kind", ["versioned", "config"])
 @pytest.mark.parametrize("model_format", ["pth", "onnx"])
 def test_programmatic_model_selection(
     localization, weights, image, tmp_path, metadata_kind, model_format
@@ -118,12 +118,10 @@ def test_programmatic_model_selection(
         collapse_close_priors=False,
     )
     metadata = config if metadata_kind == "config" else config.model_dump(mode="json")
-    if metadata_kind == "legacy":
-        metadata.pop("schema_version")
     original = metadata.model_dump(mode="json") if metadata_kind == "config" else dict(metadata)
     selected = weights / f"model.{model_format}"
     argument = selected if model_format == "onnx" else str(selected)
-    result = localization.localize_ufish_prior(image, metadata, tmp_path, ufish_weights=argument)
+    result = localization.run_localization(image, metadata, tmp_path, ufish_weights=argument)
     assert result["metadata"]["ufish_weights"] == str(selected)
     identity = json.loads(pq.read_schema(tmp_path / "centroids.parquet").metadata[b"localize_psf"])
     assert identity["ufish_weights"] == str(selected)
@@ -134,7 +132,7 @@ def test_programmatic_model_selection(
     # Model changes through the keyword must invalidate the saved detections too.
     other_model = weights / ("model.pth" if model_format == "onnx" else "model.onnx")
     with pytest.raises(ValueError, match="different input or U-FISH settings"):
-        localization.localize_ufish_prior(image, metadata, tmp_path, ufish_weights=other_model)
+        localization.run_localization(image, metadata, tmp_path, ufish_weights=other_model)
 
 
 @pytest.mark.gpu

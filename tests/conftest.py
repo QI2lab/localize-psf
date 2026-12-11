@@ -5,6 +5,6 @@ import pytest
 
 @pytest.fixture(scope="session")
 def localization():
-    from localize_psf import workflow
+    from localize_psf import localization_io
 
-    return workflow
+    return localization_io

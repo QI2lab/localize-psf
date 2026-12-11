@@ -7,10 +7,11 @@ import pytest
 from localize_psf.batch_fitting import fit_rois
 from localize_psf.config import FitFilters, LocalizationConfig
 from localize_psf.fit_psf import gaussian3d_psf_model
+from localize_psf.localization_io import plot_calibration
 from localize_psf.localize import get_coords, prepare_rois
 from localize_psf.processing import fit_filter_mask
+from localize_psf.psf_analysis import analyze_psf
 from localize_psf.rois import get_centered_rois
-from localize_psf.workflow import analyze_psf, plot_calibration
 
 pytestmark = [pytest.mark.cpu, pytest.mark.example]
 
