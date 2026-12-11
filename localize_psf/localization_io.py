@@ -146,7 +146,7 @@ def ome_zarr_image_paths(source: str) -> list[str]:
 
 
 def open_image(
-    source: str, calibration: Mapping | None = None
+    source: str, calibration: Mapping | None = None, *, series: int | None = None
 ) -> tuple[np.ndarray | TensorStore, dict[str, Any]]:
     """Open the highest-resolution image while preserving its stored axis order.
 
@@ -158,6 +158,8 @@ def open_image(
         are selected from OME multiscales metadata.
     calibration : Mapping, optional
         Explicit ``voxel_size_zyx_um`` and ``origin_zyx_um`` in micrometers.
+    series : int, optional
+        Zero-based OME-TIFF image/position. Required for multi-image TIFFs.
 
     Returns
     -------
@@ -174,6 +176,8 @@ def open_image(
         be represented by the fitter's axis-aligned coordinate system.
     """
     if not source.lower().endswith((".tif", ".tiff")):
+        if series is not None:
+            raise ValueError("Select OME-Zarr positions by image group path, not series")
         from yaozarrs import convert_version, open_group, v05
 
         paths = ome_zarr_image_paths(source)
@@ -196,17 +200,20 @@ def open_image(
 
     # tifffile owns OME XML parsing, series axes, pyramid levels and decoding.
     with tifffile.TiffFile(source) as stored:
-        if not stored.is_ome or len(stored.series) != 1:
-            raise ValueError("Input must contain a single OME-TIFF image")
+        if not stored.is_ome:
+            raise ValueError("Input must be OME-TIFF")
+        if series is None and len(stored.series) != 1:
+            raise ValueError(f"OME-TIFF has {len(stored.series)} images; select series=position")
+        index = 0 if series is None else series
+        if type(index) is not int or not 0 <= index < len(stored.series):
+            raise ValueError("Selected OME-TIFF series is outside the file")
         ome = tifffile.xml2dict(stored.ome_metadata)["OME"]
         image = ome["Image"]
         if isinstance(image, list):
-            if len(image) != 1:
-                raise ValueError("Input must contain a single OME-TIFF image")
-            image = image[0]
+            image = image[index]
         pixels = image["Pixels"]
-        series = stored.series[0].levels[0]
-        axes = series.axes.lower()
+        selected = stored.series[index].levels[0]
+        axes = selected.axes.lower()
         spacing = np.array(
             [
                 float(pixels.get("PhysicalSize" + a, 1))
@@ -235,12 +242,13 @@ def open_image(
             channel_metadata = [channel_metadata]
         metadata = dict(
             axes=axes,
+            series=index,
             voxel_size_zyx_um=spacing,
             origin_zyx_um=origin,
             source_metadata=ome,
             channel_names=[c.get("Name", c.get("ID")) for c in channel_metadata],
         )
-        return series.asarray(out="memmap"), metadata
+        return selected.asarray(out="memmap"), metadata
 
 
 def prepare_volume(
@@ -412,6 +420,7 @@ def run_localization(
     *,
     ufish_weights: str | PathLike[str] | None = None,
     model: GaussianModel | None = None,
+    series: int | None = None,
 ) -> LocalizationResult:
     """Load/select data and run core localization, optionally saving centroid checkpoints.
 
@@ -419,6 +428,7 @@ def run_localization(
     unversioned metadata is unsupported. The numerical entry point is
     workflow.localize_ufish_prior; this adapter adds readers, crop/axis selection,
     checkpoint reuse and the metadata needed by file exports.
+    ``series`` selects a zero-based OME-TIFF position.
     """
     from localize_psf.workflow import _override_parameters, fit_candidates
 
@@ -432,7 +442,7 @@ def run_localization(
     source = None
     if isinstance(data, (str, PathLike)):
         source = str(data) if "://" in str(data) else str(Path(data).resolve())
-        data, stored = open_image(source, supplied)
+        data, stored = open_image(source, supplied, series=series)
         metadata.update(
             {
                 name: value
@@ -442,6 +452,9 @@ def run_localization(
         )
         geometry = {name: tuple(metadata[name]) for name in ("voxel_size_zyx_um", "origin_zyx_um")}
         config = LocalizationConfig.model_validate(config.model_dump() | geometry)
+        metadata["input_uri"] = source
+    elif series is not None:
+        raise ValueError("Series selection requires an OME-TIFF filename")
     data, keys = _prepare_data(data, metadata)
     spacing = np.asarray(config.voxel_size_zyx_um)
     origin = np.asarray(config.origin_zyx_um)
@@ -537,6 +550,7 @@ def _detect_centroids(
                 weights_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         identity = dict(
             source=source,
+            series=metadata.get("series"),
             shape=list(data.shape),
             dtype=str(data.dtype),
             axes=metadata["axes"],
@@ -576,6 +590,9 @@ def _detect_centroids(
             saved = pq.read_table(checkpoint)
             previous = json.loads((saved.schema.metadata or {}).get(b"localize_psf", b"{}"))
             completed = {tuple(key) for key in previous.pop("completed_volumes", [])}
+            previous.setdefault(
+                "series", 0 if source and source.lower().endswith((".tif", ".tiff")) else None
+            )
             if previous != identity:
                 raise ValueError(
                     "Centroid checkpoint has different input or U-FISH settings; use a different output directory"

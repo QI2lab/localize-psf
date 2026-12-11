@@ -35,6 +35,9 @@ save_localizations(result, "results", export_trackpy=True)
 
 See [programmatic examples](examples/localize_ufish_prior.md) for U-FISH weights,
 separate detection/fitting, bounds, file input and result export.
+Batch examples cover [timepoints](examples/localize_ufish_prior.md#batch-all-timepoints),
+[OME-Zarr positions](examples/localize_ufish_prior.md#batch-ome-zarr-positions) and
+[OME-TIFF positions](examples/localize_ufish_prior.md#batch-ome-tiff-positions).
 
 # Examples
 Scripts illustrating example usage of localize-psf are available in [examples](examples).

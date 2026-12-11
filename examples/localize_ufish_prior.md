@@ -144,7 +144,8 @@ loaded = LocalizationConfig.load("localization.json")
 **Config requirements:** OME-Zarr/OME-TIFF input and calibrated configuration.
 `batch_axes=True` selects all times/channels; False uses `timepoint` and `channel`.
 
-**Options:** `model` and `ufish_weights`, as above. Optional `crop_zyx_px` in config
+**Options:** `model` and `ufish_weights`, as above; `series` selects a TIFF position.
+Optional `crop_zyx_px` in config
 uses `(z_start, z_stop, y_start, y_stop, x_start, x_stop)` with exclusive stops.
 
 ```python
@@ -152,6 +153,79 @@ from localize_psf.localization_io import run_localization
 
 file_result = run_localization("spots.ome.zarr", loaded, model="3d")
 file_parameters = file_result["fit_results"]["fit_params"]
+```
+
+
+## Batch all timepoints
+
+**Config requirements:** One OME-Zarr/OME-TIFF image with a time axis.
+
+**Options:** `batch_axes=True` processes every timepoint and channel.
+
+```python
+from localize_psf.localization_io import run_localization, save_localizations
+
+batch_config = loaded.model_copy(update={"batch_axes": True})
+result = run_localization("spots.ome.zarr", batch_config, model="3d")
+save_localizations(result, "results/all-timepoints", export_trackpy=True)
+```
+
+## Batch selected timepoints
+
+**Config requirements:** Calibrated configuration and the timepoints/channel to process.
+
+**Options:** `batch_axes=False`, zero-based `timepoint` and `channel`.
+
+```python
+for timepoint in (0, 1):
+    selected = loaded.model_copy(update={
+        "batch_axes": False, "timepoint": timepoint, "channel": 0,
+    })
+    result = run_localization("spots.ome.zarr", selected, model="3d")
+    save_localizations(result, f"results/timepoint-{timepoint:04d}")
+```
+
+## Batch OME-Zarr positions
+
+**Config requirements:** An OME-Zarr collection with one image group per position.
+Keep common fitting parameters; read spacing/origin separately for each position.
+
+**Options:** `ome_zarr_image_paths` lists positions; `batch_axes=True` includes
+all timepoints/channels in each position.
+
+```python
+from localize_psf.localization_io import ome_zarr_image_paths
+
+settings = loaded.model_dump(
+    mode="json", exclude={"voxel_size_zyx_um", "origin_zyx_um"},
+)
+settings["batch_axes"] = True
+for position, source in enumerate(ome_zarr_image_paths("positions.ome.zarr")):
+    result = run_localization(source, settings, model="3d")
+    save_localizations(result, f"results/zarr-position-{position:04d}")
+```
+
+## Batch OME-TIFF positions
+
+**Config requirements:** An OME-TIFF containing one image series per position.
+Keep common fitting parameters; read spacing/origin separately for each series.
+
+**Options:** `series` is the zero-based position index; `batch_axes=True`
+includes all timepoints/channels in that position.
+
+```python
+import tifffile
+
+source = "positions.ome.tif"
+with tifffile.TiffFile(source) as stored:
+    position_count = len(stored.series)
+settings = loaded.model_dump(
+    mode="json", exclude={"voxel_size_zyx_um", "origin_zyx_um"},
+)
+settings["batch_axes"] = True
+for position in range(position_count):
+    result = run_localization(source, settings, series=position, model="3d")
+    save_localizations(result, f"results/tiff-position-{position:04d}")
 ```
 
 ## Save results: `save_localizations`

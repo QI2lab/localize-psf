@@ -307,6 +307,87 @@ def test_full_time_channel_scope_and_separate_xy_planes(
         assert np.all(features[["z", "y", "x"]].to_numpy() < hi + 1e-4)
 
 
+@pytest.mark.parametrize("file_format", ["zarr", "tiff"])
+def test_ome_position_batches_preserve_timepoints_and_world_coordinates(
+    localization, scene, tmp_path, file_format
+):
+    import tifffile
+    from yaozarrs import DimSpec, v05
+    from yaozarrs.write.v05 import write_bioformats2raw
+
+    image, config, truth = scene
+    counts = np.stack([image, np.roll(image, 2, axis=-1)])[:, None]
+    spacing = config.voxel_size_zyx_um
+    origins = [np.asarray(config.origin_zyx_um), np.asarray(config.origin_zyx_um) + (0, 2, -1)]
+    source = tmp_path / f"positions.ome.{file_format if file_format == 'zarr' else 'tif'}"
+    if file_format == "zarr":
+        dimensions = [DimSpec(name="t", size=2), DimSpec(name="c", size=1)] + [
+            DimSpec(name=axis, size=size, scale=step, unit="micrometer")
+            for axis, size, step in zip("zyx", image.shape, spacing, strict=True)
+        ]
+        images = {}
+        for position, origin in enumerate(origins):
+            scale = v05.Multiscale.from_dims(dimensions)
+            scale.datasets[0].coordinateTransformations.append(
+                v05.TranslationTransformation(translation=[0, 0, *origin])
+            )
+            images[str(position)] = (v05.Image(multiscales=[scale]), [counts])
+        write_bioformats2raw(source, images, writer="tensorstore")
+        paths = localization.ome_zarr_image_paths(str(source))
+    else:
+        planes = [z for _, _, z in np.ndindex(counts.shape[:3])]
+        with tifffile.TiffWriter(source, ome=True) as stored:
+            for position, origin in enumerate(origins):
+                stored.write(
+                    counts,
+                    photometric="minisblack",
+                    metadata={
+                        "axes": "TCZYX",
+                        "Name": f"position-{position}",
+                        "PhysicalSizeZ": spacing[0],
+                        "PhysicalSizeY": spacing[1],
+                        "PhysicalSizeX": spacing[2],
+                        "Plane": {
+                            "PositionZ": [origin[0] + z * spacing[0] for z in planes],
+                            "PositionY": [origin[1]] * len(planes),
+                            "PositionX": [origin[2]] * len(planes),
+                        },
+                    },
+                )
+        paths = [str(source), str(source)]
+    settings = config.model_dump(mode="json", exclude={"voxel_size_zyx_um", "origin_zyx_um"})
+    settings["batch_axes"] = True
+    for position, path in enumerate(paths):
+        selection = {"series": position} if file_format == "tiff" else {}
+        result = localization.run_localization(path, settings, **selection)
+        assert set(result["candidate_timepoints"]) == {0, 1}
+        assert set(result["candidate_channels"]) == {0}
+        assert result["metadata"]["input_uri"] == path
+        np.testing.assert_allclose(result["metadata"]["origin_zyx_um"], origins[position])
+        for timepoint in (0, 1):
+            selected = (result["candidate_timepoints"] == timepoint) & result["fit_results"][
+                "success"
+            ]
+            centers = result["fit_results"]["fit_params"][selected][:, (3, 2, 1)]
+            expected = (
+                truth[[3, 2, 1]]
+                + origins[position]
+                - origins[0]
+                + (0, 0, 2 * timepoint * spacing[2])
+            )
+            assert np.min(np.linalg.norm(centers - expected, axis=1)) < 0.005
+        output = tmp_path / f"result-{position}"
+        localization.save_localizations(result, output)
+        rows, metadata = localization.read_localizations(output)
+        assert set(rows.frame) == {0, 1}
+        np.testing.assert_allclose(metadata["origin_zyx_um"], origins[position])
+    if file_format == "tiff":
+        checkpoint = tmp_path / "selected-position"
+        localization.run_localization(str(source), config, checkpoint, series=0)
+        with pytest.raises(ValueError, match="different input or U-FISH settings"):
+            localization.run_localization(str(source), config, checkpoint, series=1)
+
+
 def test_checkpoint_identity_and_fit_only_reuse(localization, scene, tmp_path):
     image, config, _ = scene
     result = localization.run_localization(image, config, tmp_path)
