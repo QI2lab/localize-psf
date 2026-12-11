@@ -27,8 +27,8 @@ Documentation = "https://localize-psf.readthedocs.io"
 [project.optional-dependencies]
 gpu = [
   "cupy-cuda12x[ctk]>=14.1.1",
-  "pyGpufit @ https://github.com/QI2lab/localize-psf/releases/download/gpufit-wheels-v1.2.0-r1/pygpufit-1.2.0-py3-none-linux_x86_64.whl#sha256=b1f8b464f2ddc8fcd3a728544612e026deabdebb273c41ee2ca23f00f29f69b4 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
-  "pyGpufit @ https://github.com/QI2lab/localize-psf/releases/download/gpufit-wheels-v1.2.0-r1/pygpufit-1.2.0-py3-none-win_amd64.whl#sha256=45ceff372f504a023bf730dad06efc83c4981eaa545afd2c8a0d3649e294c706 ; sys_platform == 'win32' and platform_machine == 'AMD64'",
+  "pyGpufit @ https://github.com/QI2lab/localize-psf/releases/download/gpufit-wheels-v1.2.0-r2/pygpufit-1.2.0-py3-none-manylinux_2_28_x86_64.whl#sha256=cf33103fb9d59818c098f90016f1d4250a0ad951aad8d4eafbe8014d6275b4bc ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "pyGpufit @ https://github.com/QI2lab/localize-psf/releases/download/gpufit-wheels-v1.2.0-r2/pygpufit-1.2.0-py3-none-win_amd64.whl#sha256=ce01b401b5b34ecccb8bd6571dcdef4f455616c4a24d539bf68d348b7ceadf68 ; sys_platform == 'win32' and platform_machine == 'AMD64'",
 ]
 example = [
   "yaozarrs[io,write-tensorstore] @ git+https://github.com/imaging-formats/yaozarrs.git@main",
