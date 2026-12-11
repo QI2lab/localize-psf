@@ -92,9 +92,10 @@ Both builds use the CUDA SDK pinned in `build_support/pyproject.toml`.
 
 The hosted Ubuntu 22.04 job verifies its glibc 2.35 baseline, builds and audits
 the portable wheel, runs compiled-library ABI unit tests including the `sm_86`
-target, and uploads the wheel with its SHA256 digest on every push and pull
-request. The optional self-hosted GPU job downloads that same run's artifact,
-verifies its digest and ABI, and runs real CUDA unit and integration tests.
+target, and uploads the wheel with its SHA256 digest for pull requests, pushes
+to `main`, and release tags. The optional self-hosted GPU job downloads that
+same run's artifact, verifies its digest and ABI, and runs real CUDA unit and
+integration tests.
 It never substitutes an older release wheel for the just-built artifact.
 
 The existing `gpufit-wheels-v1.2.0-r1` Linux artifact requires `GLIBC_2.38`
@@ -133,8 +134,8 @@ The compiled ABI remains a required unit test in the CUDA build jobs.
 
 GitHub Actions runs the existing CPU/distribution checks on Windows and Linux.
 The [CUDA build workflow](../.github/workflows/gpu.yml) also runs on every
-push and pull request with Ubuntu 22.04 and Windows Server 2022, Python 3.12.10
-and uv 0.12.3. Both jobs start with an empty uv cache, run
+push to `main` and pull request with Ubuntu 22.04 and Windows Server 2022,
+Python 3.12.10 and uv 0.12.3. Both jobs start with an empty uv cache, run
 `uv sync --locked --extra gpu`, and run production build-support and compiled ABI
 unit tests. The ABI unit tests check the pinned native source, precision,
 toolchain and required cuBLAS runtime artifacts. They use the `pyproject.toml`

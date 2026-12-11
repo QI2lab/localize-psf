@@ -468,6 +468,204 @@ def _write_parquet(reader: RecordBatchReader, path: Path) -> None:
     temporary.replace(path)
 
 
+def _legacy_channel_configs(
+    metadata: dict[str, Any], channels: set[int]
+) -> dict[int, LocalizationConfig]:
+    """Convert legacy optical metadata to the shared configuration for each channel.
+
+    Wavelengths may be keyed by channel. Missing fit policies use optical width
+    bounds in micrometers; explicit policies and all other settings are preserved.
+    """
+    for name in ("numerical_aperture", "wavelength_um", "refractive_index", "relative_sigma_range"):
+        if metadata.get(name) is None:
+            raise ValueError(f"Provide {name} in metadata")
+    options = {name: metadata[name] for name in LocalizationConfig.model_fields if name in metadata}
+    options.setdefault("return_covariance", True)
+    defaults = LocalizationConfig()
+    configs = {}
+    for channel in channels:
+        wavelength = metadata["wavelength_um"]
+        if isinstance(wavelength, Mapping):
+            wavelength = wavelength.get(channel, wavelength.get(str(channel)))
+        if wavelength is None:
+            raise ValueError(f"Provide wavelength_um for channel {channel}")
+        channel_options = dict(options, wavelength_um=float(wavelength))
+        if "fit_parameters" not in channel_options:
+            widths = gaussian_width_bounds(
+                metadata["numerical_aperture"],
+                wavelength,
+                metadata["refractive_index"],
+                metadata["voxel_size_zyx_um"],
+                relative_sigma_range=metadata["relative_sigma_range"],
+                sampling_floor_pixels=0,
+                use_gpu=False,
+            )
+            parameters = dict(defaults.fit_parameters)
+            for name, axis in (("sxy", 1), ("sz", 0)):
+                parameters[name] = Parameter(
+                    lower=float(widths["lower_sigma_zyx_um"][axis]),
+                    upper=float(widths["upper_sigma_zyx_um"][axis]),
+                    initial=float(widths["nominal_sigma_zyx_um"][axis]),
+                )
+            channel_options["fit_parameters"] = parameters
+        configs[channel] = LocalizationConfig.model_validate_json(
+            json.dumps(
+                channel_options,
+                default=lambda v: v.model_dump() if isinstance(v, Parameter) else v.tolist(),
+            )
+        )
+    return configs
+
+
+def _detect_centroids(
+    data: np.ndarray | TensorStore,
+    keys: tuple[tuple[int, ...], ...],
+    configs: dict[int, LocalizationConfig],
+    *,
+    metadata: dict[str, Any],
+    source: str | None,
+    crop_offset: np.ndarray,
+    output_dir: str | PathLike | None,
+) -> tuple[np.ndarray, list[int]]:
+    """Detect crop-local ZYX pixels, resuming completed volumes when requested.
+
+    Keys identify (time, channel) volumes or (time, channel, z) planes. Checkpoints
+    store source-image pixels; returned pixels are relative to the batch crop.
+    The detector is released before fitting starts. Checkpoint identity includes
+    geometry and detection settings, allowing fitting-only changes to reuse priors.
+    """
+    from tqdm.auto import tqdm
+    from ufish.utils.log import logger as ufish_logger
+
+    ufish_logger.disable("ufish")
+    representative = next(iter(configs.values()))
+    mode = representative.fit_model
+    spacing = metadata["voxel_size_zyx_um"]
+    origin = metadata["origin_zyx_um"]
+    checkpoint, completed = None, set()
+    if output_dir is not None:
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+
+        weights = Path(representative.ufish_weights)
+        weights_hash = None
+        if weights.is_file():
+            with weights.open("rb") as stream:
+                weights_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        identity = dict(
+            source=source,
+            shape=list(data.shape),
+            dtype=str(data.dtype),
+            axes=metadata["axes"],
+            voxel_size_zyx_um=spacing.tolist(),
+            origin_zyx_um=origin.tolist(),
+            crop_zyx_px=list(metadata["crop_zyx_px"]) if metadata.get("crop_zyx_px") else None,
+            ufish_weights=representative.ufish_weights,
+            weights_sha256=weights_hash,
+            fit_model=mode,
+            blend_3d=representative.blend_3d,
+            intensity_threshold=representative.intensity_threshold,
+            collapse_close_priors=representative.collapse_close_priors,
+            prior_merge_optics={
+                str(channel): [cfg.numerical_aperture, cfg.wavelength_um, cfg.refractive_index]
+                for channel, cfg in configs.items()
+            }
+            if representative.collapse_close_priors
+            else None,
+            exclude_edge_centroids=representative.exclude_edge_centroids,
+            edge_margin_px=representative.edge_margin_px
+            if representative.exclude_edge_centroids
+            else 0,
+            inference_batch_size=representative.inference_batch_size,
+            preprocessing_policy="ufish.predict-default-v1;fit-original-counts"
+            + (";median-gpu-size3-reflect-v1" if representative.ufish_median_filter else "")
+            + (";collapse-optical-fwhm-radial-v2" if representative.collapse_close_priors else "")
+            + (";edge-projected-footprint-v1" if representative.exclude_edge_centroids else ""),
+        )
+
+        checkpoint = Path(output_dir) / "centroids.parquet"
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        schema = pa.schema(
+            [("timepoint", pa.int64()), ("channel", pa.int64())]
+            + [(axis + "_px", pa.float64()) for axis in "zyx"]
+        )
+        saved = schema.empty_table()
+        if checkpoint.exists():
+            saved = pq.read_table(checkpoint)
+            previous = json.loads((saved.schema.metadata or {}).get(b"localize_psf", b"{}"))
+            completed = {tuple(key) for key in previous.pop("completed_volumes", [])}
+            previous.setdefault("exclude_edge_centroids", False)
+            previous.setdefault("crop_zyx_px", None)
+            previous.setdefault("collapse_close_priors", False)
+            previous.setdefault("prior_merge_optics", None)
+            previous.setdefault("edge_margin_px", 1 if previous["exclude_edge_centroids"] else 0)
+            if (
+                previous["prior_merge_optics"] is not None
+                and identity["prior_merge_optics"] is not None
+            ):
+                # New channels have no saved priors; retain and validate optics of existing ones.
+                saved_optics = previous["prior_merge_optics"]
+                current_optics = identity["prior_merge_optics"]
+                previous["prior_merge_optics"] = current_optics | saved_optics
+                identity["prior_merge_optics"] = saved_optics | current_optics
+            if previous != identity:
+                raise ValueError(
+                    "Centroid checkpoint has different input or U-FISH settings; use a different output directory"
+                )
+
+    detector = Detector()
+    candidates, offsets = [], [0]
+    try:
+        for key in tqdm(keys, desc="U-FISH inference", unit="volume"):
+            t, c = key[:2]
+            if key in completed:
+                mask = (pc.field("timepoint") == t) & (pc.field("channel") == c)
+                if mode == "2d":
+                    mask = mask & (pc.field("z_px") == key[2] + int(crop_offset[0]))
+                table = saved.filter(mask)
+                points = (
+                    np.column_stack([table[axis + "_px"].to_numpy() for axis in "zyx"])
+                    - crop_offset
+                )
+            else:
+                image = data[t, c]
+                if mode == "2d":
+                    image = image[key[2] : key[2] + 1]
+                image = np.asarray(image)
+                if not np.isfinite(image).all() or (
+                    representative.estimator == "MLE" and np.any(image < 0)
+                ):
+                    raise ValueError(
+                        "Localization requires finite counts; Poisson MLE requires nonnegative counts"
+                    )
+                points = detector.detect(image, configs[c], cache=False)[0]
+                del image
+                if mode == "2d":
+                    points[:, 0] += key[2]
+                if checkpoint is not None:
+                    columns = dict(
+                        timepoint=np.full(len(points), t, int),
+                        channel=np.full(len(points), c, int),
+                        **{
+                            axis + "_px": points[:, i] + crop_offset[i]
+                            for i, axis in enumerate("zyx")
+                        },
+                    )
+                    saved = pa.concat_tables([saved, pa.table(columns, schema=schema)])
+                    completed.add(key)
+                    status = json.dumps(dict(identity, completed_volumes=sorted(completed))).encode(
+                        "utf-8"
+                    )
+                    saved = saved.replace_schema_metadata({b"localize_psf": status})
+                    _write_parquet(saved.to_reader(), checkpoint)
+            candidates.append(points)
+            offsets.append(offsets[-1] + len(points))
+    finally:
+        detector.release()
+    return np.concatenate(candidates), offsets
+
+
 def localize_ufish_prior(
     data: np.ndarray | TensorStore | str | PathLike,
     metadata: Mapping | LocalizationConfig | None = None,
@@ -535,6 +733,7 @@ def localize_ufish_prior(
     current inference volume (3D) or plane (2D) is materialized for U-FISH;
     subsequent fit batches read ROI samples. Original counts are fitted.
     """
+    # Resolve settings before opening the input, so invalid options fail early.
     raw = (
         metadata.model_dump(mode="json")
         if isinstance(metadata, LocalizationConfig)
@@ -557,6 +756,7 @@ def localize_ufish_prior(
         config = LocalizationConfig.model_validate_json(json.dumps(raw))
         metadata = dict(config.model_dump(mode="json"), psf_diagnostics=False)
     else:
+        defaults = LocalizationConfig()
         allowed = set(LocalizationConfig.model_fields) | {
             "axes",
             "psf_diagnostics",
@@ -567,11 +767,12 @@ def localize_ufish_prior(
         metadata = {
             "batch_axes": True,
             "psf_diagnostics": False,
-            "intensity_threshold": LocalizationConfig().intensity_threshold,
-            "fit_roi_size_um": LocalizationConfig().fit_roi_size_um,
+            "intensity_threshold": defaults.intensity_threshold,
+            "fit_roi_size_um": defaults.fit_roi_size_um,
             "psf_roi_size_px": DEFAULT_PSF_ROI_SIZE_PX,
             **raw,
         }
+    # Read the image and retain source geometry when selecting the batch crop.
     source = None
     if isinstance(data, (str, PathLike)):
         source = str(data) if "://" in str(data) else str(Path(data).resolve())
@@ -606,188 +807,33 @@ def localize_ufish_prior(
     if mode == "2d" and metadata["psf_diagnostics"]:
         raise ValueError("PSF diagnostics require 3D volumes")
 
-    configs = {}
-    for channel in {c for _, c in keys}:
-        if versioned:
-            configs[channel] = config
-            continue
-        for name in (
-            "numerical_aperture",
-            "wavelength_um",
-            "refractive_index",
-            "relative_sigma_range",
-        ):
-            if metadata.get(name) is None:
-                raise ValueError(f"Provide {name} in metadata")
-        wavelength = metadata["wavelength_um"]
-        if isinstance(wavelength, Mapping):
-            wavelength = wavelength.get(channel, wavelength.get(str(channel)))
-        if wavelength is None:
-            raise ValueError(f"Provide wavelength_um for channel {channel}")
-        widths = gaussian_width_bounds(
-            metadata["numerical_aperture"],
-            wavelength,
-            metadata["refractive_index"],
-            spacing,
-            relative_sigma_range=metadata["relative_sigma_range"],
-            sampling_floor_pixels=0,
-            use_gpu=False,
-        )
-        parameters = dict(LocalizationConfig().fit_parameters)
-        for name, axis in (("sxy", 1), ("sz", 0)):
-            parameters[name] = Parameter(
-                lower=float(widths["lower_sigma_zyx_um"][axis]),
-                upper=float(widths["upper_sigma_zyx_um"][axis]),
-                initial=float(widths["nominal_sigma_zyx_um"][axis]),
-            )
-        options = {
-            name: metadata[name] for name in LocalizationConfig.model_fields if name in metadata
-        }
-        options.update(
-            wavelength_um=float(wavelength),
-            fit_parameters=metadata.get("fit_parameters", parameters),
-            return_covariance=metadata.get("return_covariance", True),
-            voxel_size_zyx_um=tuple(spacing),
-            origin_zyx_um=tuple(origin),
-        )
-        configs[channel] = LocalizationConfig.model_validate_json(
-            json.dumps(
-                options,
-                default=lambda v: v.model_dump() if isinstance(v, Parameter) else v.tolist(),
-            )
-        )
+    channels = {channel for _, channel in keys}
+    configs = (
+        {channel: config for channel in channels}
+        if versioned
+        else _legacy_channel_configs(metadata, channels)
+    )
 
     import cupy as cp
     import torch
     from tqdm.auto import tqdm
-    from ufish.utils.log import logger as ufish_logger
 
     if not torch.cuda.is_available() or cp.cuda.runtime.getDeviceCount() < 1:
         raise RuntimeError("Localization requires a real CUDA GPU in the installed environment")
-    ufish_logger.disable("ufish")
     representative = next(iter(configs.values()))
-    weights = Path(representative.ufish_weights)
-    weights_hash = None
-    if weights.is_file():
-        with weights.open("rb") as stream:
-            weights_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    identity = dict(
-        source=source,
-        shape=list(data.shape),
-        dtype=str(data.dtype),
-        axes=metadata["axes"],
-        voxel_size_zyx_um=spacing.tolist(),
-        origin_zyx_um=origin.tolist(),
-        crop_zyx_px=list(metadata["crop_zyx_px"]) if metadata.get("crop_zyx_px") else None,
-        ufish_weights=representative.ufish_weights,
-        weights_sha256=weights_hash,
-        fit_model=mode,
-        blend_3d=representative.blend_3d,
-        intensity_threshold=representative.intensity_threshold,
-        collapse_close_priors=representative.collapse_close_priors,
-        prior_merge_optics={
-            str(channel): [cfg.numerical_aperture, cfg.wavelength_um, cfg.refractive_index]
-            for channel, cfg in configs.items()
-        }
-        if representative.collapse_close_priors
-        else None,
-        exclude_edge_centroids=representative.exclude_edge_centroids,
-        edge_margin_px=representative.edge_margin_px
-        if representative.exclude_edge_centroids
-        else 0,
-        inference_batch_size=representative.inference_batch_size,
-        preprocessing_policy="ufish.predict-default-v1;fit-original-counts"
-        + (";median-gpu-size3-reflect-v1" if representative.ufish_median_filter else "")
-        + (";collapse-optical-fwhm-radial-v2" if representative.collapse_close_priors else "")
-        + (";edge-projected-footprint-v1" if representative.exclude_edge_centroids else ""),
-    )
     inference_keys = (
         tuple((t, c, z) for t, c in keys for z in range(data.shape[2])) if mode == "2d" else keys
     )
-    checkpoint, completed = None, set()
-    if output_dir is not None:
-        import pyarrow as pa
-        import pyarrow.compute as pc
-        import pyarrow.parquet as pq
-
-        checkpoint = Path(output_dir) / "centroids.parquet"
-        checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        schema = pa.schema(
-            [("timepoint", pa.int64()), ("channel", pa.int64())]
-            + [(axis + "_px", pa.float64()) for axis in "zyx"]
-        )
-        saved = schema.empty_table()
-        if checkpoint.exists():
-            saved = pq.read_table(checkpoint)
-            previous = json.loads((saved.schema.metadata or {}).get(b"localize_psf", b"{}"))
-            completed = {tuple(key) for key in previous.pop("completed_volumes", [])}
-            previous.setdefault("exclude_edge_centroids", False)
-            previous.setdefault("crop_zyx_px", None)
-            previous.setdefault("collapse_close_priors", False)
-            previous.setdefault("prior_merge_optics", None)
-            previous.setdefault("edge_margin_px", 1 if previous["exclude_edge_centroids"] else 0)
-            if (
-                previous["prior_merge_optics"] is not None
-                and identity["prior_merge_optics"] is not None
-            ):
-                # New channels have no saved priors; retain and validate optics of existing ones.
-                identity["prior_merge_optics"] = (
-                    previous["prior_merge_optics"] | identity["prior_merge_optics"]
-                )
-                for channel, optics in identity["prior_merge_optics"].items():
-                    previous["prior_merge_optics"].setdefault(channel, optics)
-            if previous != identity:
-                raise ValueError(
-                    "Centroid checkpoint has different input or U-FISH settings; use a different output directory"
-                )
-
-    detector = Detector()
-    candidates, offsets = [], [0]
-    try:
-        for key in tqdm(inference_keys, desc="U-FISH inference", unit="volume"):
-            t, c = key[:2]
-            if key in completed:
-                mask = (pc.field("timepoint") == t) & (pc.field("channel") == c)
-                if mode == "2d":
-                    mask = mask & (pc.field("z_px") == key[2] + int(crop_offset[0]))
-                table = saved.filter(mask)
-                points = (
-                    np.column_stack([table[axis + "_px"].to_numpy() for axis in "zyx"])
-                    - crop_offset
-                )
-            else:
-                image = np.asarray(data[t, c, key[2] : key[2] + 1] if mode == "2d" else data[t, c])
-                if not np.isfinite(image).all() or (
-                    representative.estimator == "MLE" and np.any(image < 0)
-                ):
-                    raise ValueError(
-                        "Localization requires finite counts; Poisson MLE requires nonnegative counts"
-                    )
-                points = detector.detect(image, configs[c], cache=False)[0]
-                del image
-                if mode == "2d":
-                    points[:, 0] += key[2]
-                if checkpoint is not None:
-                    columns = dict(
-                        timepoint=np.full(len(points), t, int),
-                        channel=np.full(len(points), c, int),
-                        **{
-                            axis + "_px": points[:, i] + crop_offset[i]
-                            for i, axis in enumerate("zyx")
-                        },
-                    )
-                    saved = pa.concat_tables([saved, pa.table(columns, schema=schema)])
-                    completed.add(key)
-                    status = json.dumps(dict(identity, completed_volumes=sorted(completed))).encode(
-                        "utf-8"
-                    )
-                    saved = saved.replace_schema_metadata({b"localize_psf": status})
-                    _write_parquet(saved.to_reader(), checkpoint)
-            candidates.append(points)
-            offsets.append(offsets[-1] + len(points))
-    finally:
-        detector.release()
-    candidates = np.concatenate(candidates)
+    # Complete detection and release U-FISH before allocating fit workspaces.
+    candidates, offsets = _detect_centroids(
+        data,
+        inference_keys,
+        configs,
+        metadata=metadata,
+        source=source,
+        crop_offset=crop_offset,
+        output_dir=output_dir,
+    )
     times, channels = np.repeat(np.asarray(inference_keys)[:, :2].T, np.diff(offsets), axis=1)
     centers = volume_origin + candidates * spacing
     coords = get_coords(data.shape[-3:], spacing, origin=volume_origin)
@@ -795,8 +841,8 @@ def localize_ufish_prior(
     if mode == "2d":
         roi_size[0] = 1
     rois = get_centered_rois(np.rint(candidates).astype(int), roi_size, [0, 0, 0], data.shape[-3:])
-    fits = None
-    for channel, config in list(configs.items()):
+    # Calibrate one shared tilt per channel before fitting individual ROIs.
+    for channel, config in configs.items():
         if config.psf_model != "tilted_gaussian" or config.psf_tilt_yz_rad is not None:
             continue
         for key, first, last in zip(inference_keys, offsets[:-1], offsets[1:], strict=True):
@@ -822,7 +868,9 @@ def localize_ufish_prior(
         }
         if len(configs) == 1:
             metadata["psf_tilt_yz_rad"] = next(iter(configs.values())).psf_tilt_yz_rad
+    # Fit original counts in bounded ROI batches, then filter each volume.
     fitting_model = gaussian_model(representative)
+    fits = None
     for key, first, last in tqdm(
         zip(inference_keys, offsets[:-1], offsets[1:], strict=True),
         total=len(inference_keys),
@@ -857,21 +905,20 @@ def localize_ufish_prior(
             )
             fits = _accumulate_fit_batch(fits, batch, start, len(candidates))
         del footprint, image
-        if fits is not None and last > first:
-            # Finish the entire volume/plane before suppressing converged duplicates.
-            selected = slice(first, last)
-            distances = (
-                optical_parameters(config)["collapse_distance_zyx_um"]
-                if config.collapse_close_priors
-                else None
-            )
-            fits["filter_pass"][selected] = fit_filter_mask(
-                fits["fit_params"][selected],
-                fits["success"][selected],
-                fits["covariance_valid"][selected] if "covariance_valid" in fits else None,
-                config.fit_filters,
-                collapse_distance_zyx_um=distances,
-            )
+        # Finish the entire volume/plane before suppressing converged duplicates.
+        selected = slice(first, last)
+        distances = (
+            optical_parameters(config)["collapse_distance_zyx_um"]
+            if config.collapse_close_priors
+            else None
+        )
+        fits["filter_pass"][selected] = fit_filter_mask(
+            fits["fit_params"][selected],
+            fits["success"][selected],
+            fits["covariance_valid"][selected] if "covariance_valid" in fits else None,
+            config.fit_filters,
+            collapse_distance_zyx_um=distances,
+        )
     if fits is None:
         empty = np.empty((0, 0))
         fits = fit_packed_rois(
@@ -883,7 +930,10 @@ def localize_ufish_prior(
             np.empty(0, bool),
             model=fitting_model,
         )
-    volume_offsets = offsets[:: data.shape[2] if mode == "2d" else 1]
+    # Group plane candidates back into TC volumes and return source coordinates.
+    volume_offsets = offsets
+    if mode == "2d":
+        volume_offsets = offsets[:: data.shape[2]]
     volumes = {
         key: dict(
             candidate_ids=np.arange(first, last),

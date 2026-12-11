@@ -2,6 +2,8 @@ name: CUDA builds and wheels
 
 on:
   push:
+    branches: [main]
+    tags: ['gpufit-wheels-*']
   pull_request:
   workflow_dispatch:
     inputs:
