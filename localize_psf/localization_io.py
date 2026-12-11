@@ -672,16 +672,10 @@ def plot_calibration(result: LocalizationResult) -> dict[str, Figure]:
         figure.suptitle("Focus gradient and field curvature")
 
         # Prepare physical coordinates and labels for each surface.
-        image_origin = np.asarray(result["metadata"]["origin_zyx_um"])
-        crop = result["metadata"].get("crop_zyx_px")
-        if crop is not None:
-            image_origin = (
-                image_origin + np.asarray(crop[::2]) * result["metadata"]["voxel_size_zyx_um"]
-            )
         coords = get_coords(
             volume["image_xy"].shape,
             result["metadata"]["voxel_size_zyx_um"][1:],
-            origin=image_origin[1:],
+            origin=result["metadata"]["origin_zyx_um"][1:],
         )
         curve = focus["curvature_parameters"]
         values = [
