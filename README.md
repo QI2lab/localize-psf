@@ -15,33 +15,26 @@ cd localize-psf
 uv sync --locked --extra gpu --extra example
 ```
 
-## Usage
+## Programmatic usage
 
-Run batch localization on an OME-Zarr store or OME-TIFF using a JSON
-configuration. The highest resolution is selected automatically:
+**Config requirements:** OME-Zarr/OME-TIFF and calibrated `LocalizationConfig`
+JSON, saved from Python or exported by napari-localize-psf.
 
-```bash
-uv run --locked --no-sync python -m localize_psf.batch image.ome.zarr --metadata localization.json --output-dir results
-```
-
-Start with [localization.json](examples/localization.json), or configure settings
-interactively with [napari-localize-psf](https://github.com/QI2lab/napari-localize-psf).
-Localizations are saved as Parquet files in the output directory.
-
-For numerical data, pass an array and parameters directly to core:
+**Options:** `model="3d"`, `"2d_symmetric"`, `"2d_asymmetric"` or `"3d_tilted"`;
+`ufish_weights` selects the detection model.
 
 ```python
 from localize_psf.config import LocalizationConfig
-from localize_psf.workflow import localize_ufish_prior
+from localize_psf.localization_io import run_localization, save_localizations
 
-result = localize_ufish_prior(image, LocalizationConfig(), model="3d")
-parameters = result["fit_params"]
+config = LocalizationConfig.load("localization.json")
+result = run_localization("spots.ome.zarr", config, model="3d")
+parameters = result["fit_results"]["fit_params"]
+save_localizations(result, "results", export_trackpy=True)
 ```
 
-The plugin handles image selection, controls and visualization. U-FISH,
-candidate batching, Gaussian fitting and uncertainty calculations run here.
-See the [U-FISH example](examples/localize_ufish_prior.md) for model names,
-calibration and the separate file/JSON adapter.
+See [programmatic examples](examples/localize_ufish_prior.md) for U-FISH weights,
+separate detection/fitting, bounds, file input and result export.
 
 # Examples
 Scripts illustrating example usage of localize-psf are available in [examples](examples).

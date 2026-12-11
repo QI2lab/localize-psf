@@ -1,110 +1,193 @@
-# U-FISH detection and Gaussian localization
+# Programmatic localization
 
-The numerical pipeline is `data + LocalizationConfig → U-FISH candidates → Gaussian fits`.
-The plugin prepares image selections and displays results. All detection, model
-selection, tilt calibration, fitting and uncertainty calculations run in
-`localize_psf`.
+## Configuration
 
-## Python
+**Config requirements:** OME-Zarr or OME-TIFF counts. This example selects
+one ZYX volume from TCZYX data; for a single ZYX image, use `image = np.asarray(data)`.
+Use the stored spacing/origin and set your ROI and optical parameters. Lengths use µm.
 
-Pass a NumPy array or TensorStore with YX, ZYX or TCZYX axes. Select/crop the
-image before calling the core, and set the calibration to that selection's
-first voxel. Original finite image counts are fitted; Poisson MLE requires
-nonnegative counts.
+**Options:** `intensity_threshold`, `inference_batch_size` (default 32),
+`roi_batch_size` (32), `estimator="MLE"` or `"LSE"`, `return_covariance` (False).
 
 ```python
+import numpy as np
 from localize_psf.config import LocalizationConfig
-from localize_psf.workflow import localize_ufish_prior
+from localize_psf.localization_io import open_image
 
+data, calibration = open_image("spots.ome.zarr")  # or "spots.ome.tif"
+image = np.asarray(data[0, 0])  # TCZYX: timepoint 0, channel 0
 config = LocalizationConfig(
-    voxel_size_zyx_um=(0.2, 0.1, 0.1),
-    origin_zyx_um=(-2.0, 3.0, -4.0),
+    voxel_size_zyx_um=tuple(calibration["voxel_size_zyx_um"]),
+    origin_zyx_um=tuple(calibration["origin_zyx_um"]),
     fit_roi_size_um=(3.0, 1.5, 1.5),
+    numerical_aperture=1.35,
+    wavelength_um=0.515,
+    refractive_index=1.4,
+    intensity_threshold=0.1,
+    inference_batch_size=32,
+    roi_batch_size=32,
     return_covariance=True,
 )
+```
+
+## Detect and localize: `localize_ufish_prior`
+
+**Config requirements:** `image` and `config` above; 3D fitting needs a Z stack.
+
+**Options:** `model="3d"` (default), `"2d_symmetric"`, `"2d_asymmetric"`,
+`"3d_tilted"`; `ufish_weights` selects detection weights.
+
+```python
+from localize_psf.workflow import localize_ufish_prior
+
 result = localize_ufish_prior(image, config, model="3d")
 accepted = result["success"] & result["filter_pass"]
 parameters = result["fit_params"][accepted]
 centers_zyx_um = parameters[:, (3, 2, 1)]
+parameter_names = result["parameter_names"]
 ```
 
-Results are a flat dictionary of fit arrays, candidate coordinates and
-T/C indices. Every candidate retains its row, including failed fits. Positions
-and Gaussian widths use micrometers; `roi_bounds_zyx` uses input-image pixels.
-The core does not read files, interpret JSON, apply preview/batch selections,
-write checkpoints or create plots.
+## Gaussian model options
 
-The two stages are also available separately:
+**Config requirements:** 2D models fit each XY plane independently. Tilted 3D
+needs `psf_tilt_yz_rad` in radians, or at least three isolated spots to calibrate it.
+
+**Options:** symmetric 2D shares X/Y width; asymmetric 2D fits separate widths;
+3D shares XY width; tilted 3D fits three principal widths.
 
 ```python
-from localize_psf.workflow import detect_candidates, fit_candidates
-
-points, times, channels = detect_candidates(image, config)
-result = fit_candidates(image, points, config, timepoints=times, channels=channels)
+symmetric = localize_ufish_prior(image, config, model="2d_symmetric")
+asymmetric = localize_ufish_prior(image, config, model="2d_asymmetric")
+gaussian = localize_ufish_prior(image, config, model="3d")
+tilt_config = config.model_copy(update={"psf_tilt_yz_rad": None})
+tilted = localize_ufish_prior(image, tilt_config, model="3d_tilted")
 ```
 
-The plugin calls the same core `Detector` and `fit_spots` functions for preview
-interaction. Its worker hands data and parameters to core; it contains no fitter.
+## U-FISH weight options
 
-## Model choices
+**Config requirements:** The same `image` and `config`; detection weights are
+independent of the Gaussian model.
 
-`model=` overrides the Gaussian selection for one call without changing config.
-
-| `model` | Gaussian fit |
-| --- | --- |
-| `"2d_symmetric"` | Shared X/Y width; each XY plane fitted independently |
-| `"2d_asymmetric"` | Separate X/Y widths; each XY plane fitted independently |
-| `"3d"` | Shared X/Y width and separate Z width; default |
-| `"3d_tilted"` | Three principal widths and one shared YZ tilt per channel |
-
-2D fixes the native model's Z center at its plane and Z width at 1 µm; these
-are adapter values, not measured axial localization. The asymmetric model's
-`sx` and `sy` use the shared `fit_parameters["sxy"]` policy. Tilted fitting uses
-`psf_tilt_yz_rad` when supplied, or calibrates it from at least three isolated,
-fully supported spots. Parameter order is returned in `parameter_names`.
-
-Use `ufish_weights=` to select detection weights independently of the fit:
-
-| Model | U-FISH checkpoint name |
-| --- | --- |
-| SunTag, default | `finetune_models/v1.0.1-suntag_model.pth` |
-| SunTag, ONNX | `finetune_models/v1.0.1-suntag_model.onnx` |
-| U-FISH generic | `v1.0-alldata-ufish_c32.onnx` |
-
-Named checkpoints are downloaded and cached by U-FISH. An existing local
-`.pth` or `.onnx` path also works. Inference automatically uses the available
-CUDA device or CPU.
-
-## Files and exported JSON
-
-`localize_psf.localization_io.run_localization` is the batch adapter. It loads
-OME-Zarr/OME-TIFF, resolves axes and source calibration, applies exported T/C
-and spatial selections, and optionally saves reusable centroid checkpoints.
-It accepts `LocalizationConfig` or its version 1 exported JSON mapping.
-Unversioned metadata dictionaries are no longer supported.
+**Options:** `finetune_models/v1.0.1-suntag_model.pth` (default),
+`finetune_models/v1.0.1-suntag_model.onnx`, `v1.0-alldata-ufish_c32.onnx`
+(U-FISH generic), or a local `.pth`/`.onnx` path.
 
 ```python
-from localize_psf.localization_io import run_localization, save_localizations
-
-config = LocalizationConfig.load("localization.json")
-result = run_localization("spots.ome.zarr", config, output_dir="localizations")
-save_localizations(result, "localizations", export_trackpy=True)
+result = localize_ufish_prior(
+    image,
+    config,
+    model="3d",
+    ufish_weights="finetune_models/v1.0.1-suntag_model.onnx",
+)
 ```
 
-The adapter retains file metadata and per-volume export information around the
-core's arrays. Its fit arrays are under `result["fit_results"]`. Checkpoints
-are checked against image geometry and detection settings; fitting-only changes
-can reuse centroids. Use a fresh output directory for incompatible checkpoints.
-One config applies to the selected channels; use separate configurations for
-channels requiring different wavelengths or parameter policies.
+## Detection only: `detect_candidates`
 
-The plugin exports this same JSON and a copyable command:
+**Config requirements:** Set `config.fit_model` to `"2d"` or `"3d"` for detection.
 
-```bash
-python -m localize_psf.batch spots.ome.zarr --metadata localization.json --output-dir localizations --export-trackpy
+**Options:** Threshold, weights and inference batch size come from `config`.
+
+```python
+from localize_psf.workflow import detect_candidates
+
+points_zyx_px, timepoints, channels = detect_candidates(image, config)
 ```
 
-Exports contain accepted localizations in `localizations.parquet` and optionally
-`trackpy.parquet`. The caller controls plotting and saving. For static bead
-analysis, pass image counts and completed core fit results to
-`localize_psf.psf_analysis.analyze_psf`; the plugin displays its returned analysis.
+## Localization only: `fit_candidates`
+
+**Config requirements:** Candidate positions shaped `(N, 3)` in input-image ZYX
+pixels, plus the same calibration and fitting parameters.
+
+**Options:** `timepoints` and `channels` are integer `(N,)` arrays; both default
+to volume `(0, 0)` when omitted.
+
+```python
+from localize_psf.workflow import fit_candidates
+
+fits = fit_candidates(
+    image, points_zyx_px, config,
+    timepoints=timepoints, channels=channels,
+)
+```
+
+## Fit bounds and starting values
+
+**Config requirements:** Keep all existing `fit_parameters` entries. Widths and
+center offsets use µm; amplitude/background use image counts.
+
+**Options:** `Parameter(lower=..., upper=..., initial=..., fixed=False)`.
+The `sxy` policy applies to both lateral widths for asymmetric/tilted models.
+
+```python
+from localize_psf.config import Parameter
+
+fit_parameters = dict(config.fit_parameters)
+fit_parameters["sxy"] = Parameter(lower=0.10, upper=0.30, initial=0.16)
+fit_parameters["sz"] = Parameter(lower=0.20, upper=0.60, initial=0.35)
+bounded = config.model_copy(update={"fit_parameters": fit_parameters})
+fits = localize_ufish_prior(image, bounded, model="3d")
+```
+
+## Save/load configuration
+
+**Config requirements:** A `LocalizationConfig` or version 1 JSON exported by the plugin.
+
+**Options:** JSON file path.
+
+```python
+config.save("localization.json")
+loaded = LocalizationConfig.load("localization.json")
+```
+
+## Localize files: `run_localization`
+
+**Config requirements:** OME-Zarr/OME-TIFF input and calibrated configuration.
+`batch_axes=True` selects all times/channels; False uses `timepoint` and `channel`.
+
+**Options:** `model` and `ufish_weights`, as above. Optional `crop_zyx_px` in config
+uses `(z_start, z_stop, y_start, y_stop, x_start, x_stop)` with exclusive stops.
+
+```python
+from localize_psf.localization_io import run_localization
+
+file_result = run_localization("spots.ome.zarr", loaded, model="3d")
+file_parameters = file_result["fit_results"]["fit_params"]
+```
+
+## Save results: `save_localizations`
+
+**Config requirements:** A result from `run_localization`.
+
+**Options:** Output directory; `export_trackpy=True` also saves Trackpy results.
+
+```python
+from localize_psf.localization_io import save_localizations
+
+save_localizations(file_result, "results", export_trackpy=True)
+```
+
+## Read results: `read_localizations`
+
+**Config requirements:** A saved results directory or `localizations.parquet` file.
+
+**Options:** `timepoint` and `channel` optionally select records.
+
+```python
+from localize_psf.localization_io import read_localizations
+
+rows, metadata = read_localizations("results", timepoint=0, channel=0)
+centers_xyz_um = rows[["xum", "yum", "zum"]].to_numpy()
+```
+
+## PSF analysis: `analyze_psf`
+
+**Config requirements:** One ZYX bead volume and accepted 3D fits; use that volume's calibration.
+
+**Options:** `roi_size_zyx_px` (default `(11, 21, 21)`), `origin_zyx_um` (defaults to config).
+
+```python
+from localize_psf.psf_analysis import analyze_psf
+
+bead_fits = localize_ufish_prior(image, config, model="3d")  # image is one ZYX volume
+analysis = analyze_psf(image, bead_fits, config, roi_size_zyx_px=(11, 21, 21))
+```
