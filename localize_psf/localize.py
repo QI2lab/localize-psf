@@ -1898,7 +1898,7 @@ def plot_bead_locations(imgs: np.ndarray,
     dy = yy[1, 0] - yy[0, 0]
 
     extent_xy = [xx.min() - 0.5 * dx, xx.max() + 0.5 * dx,
-                 yy.max() + 0.5 * dy, xx.min() - 0.5 * dy]
+                 yy.max() + 0.5 * dy, yy.min() - 0.5 * dy]
 
     # create figure if no axes were provided, otherwise use given axes
     n_axes = 2 + nlists

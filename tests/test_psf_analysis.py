@@ -7,10 +7,11 @@ import pytest
 from localize_psf.batch_fitting import fit_rois
 from localize_psf.config import FitFilters, LocalizationConfig
 from localize_psf.fit_psf import gaussian3d_psf_model
+from localize_psf.localization_io import plot_calibration
 from localize_psf.localize import get_coords, prepare_rois
 from localize_psf.processing import fit_filter_mask
+from localize_psf.psf_analysis import analyze_psf
 from localize_psf.rois import get_centered_rois
-from localize_psf.workflow import analyze_psf, plot_calibration
 
 pytestmark = [pytest.mark.cpu, pytest.mark.example]
 
@@ -39,8 +40,10 @@ def bead_fits():
 
 
 @pytest.mark.integration
-def test_analyze_existing_fits_reuses_filters_and_crop_coordinates(bead_fits):
+@pytest.mark.parametrize("crop", [None, (2, 27, 3, 74, 4, 75)])
+def test_analyze_existing_fits_reuses_filters_and_crop_coordinates(bead_fits, crop):
     image, fits, config, origin = bead_fits
+    config = config.model_copy(update={"crop_zyx_px": crop})
     original = image.copy()
     result = analyze_psf(image, fits, config, roi_size_zyx_px=(8, 14, 14), origin_zyx_um=origin)
     assert result["fit_results"] is fits
@@ -58,6 +61,16 @@ def test_analyze_existing_fits_reuses_filters_and_crop_coordinates(bead_fits):
         assert set(figures) == {"focus_gradient_and_field_curvature"}
         for figure in figures.values():
             figure.canvas.draw()
+            dy, dx = config.voxel_size_zyx_um[1:]
+            expected = (
+                origin[2] - dx / 2,
+                origin[2] + (image.shape[2] - 0.5) * dx,
+                origin[1] + (image.shape[1] - 0.5) * dy,
+                origin[1] - dy / 2,
+            )
+            for axis in figure.axes:
+                for displayed in axis.images:
+                    np.testing.assert_allclose(displayed.get_extent(), expected)
     finally:
         for figure in figures.values():
             plt.close(figure)

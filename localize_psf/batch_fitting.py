@@ -50,7 +50,7 @@ def _slice_fit_controls(bounds, quality_flags, selected, nfits, nparams):
 
 def _accumulate_fit_batch(complete, batch, start, nfits):
     """Persist compact fit evidence; never retain packed samples across batches."""
-    selected = slice(start, start + len(batch["fit_params"]))
+    selected = slice(start, start + len(batch["fit_params"])) if np.ndim(start) == 0 else start
     if complete is None:
         complete = {}
         for name, value in batch.items():
@@ -66,7 +66,9 @@ def _accumulate_fit_batch(complete, batch, start, nfits):
                 complete[name] = 0.0 if name == "fit_time" else value
     for name, value in batch.items():
         if isinstance(value, np.ndarray):
-            complete[name][selected] = value + start if name == "candidate_ids" else value
+            if name == "candidate_ids":
+                value = value + start if np.ndim(start) == 0 else start[value]
+            complete[name][selected] = value
         elif name == "bounds":
             for target, side in zip(complete[name], value):
                 target[selected] = side
@@ -229,7 +231,7 @@ def fit_rois(
         "chi_sqrs": np.zeros(nfits),
         "niters": np.zeros(nfits, np.int32),
         "fit_time": 0.0,
-        "model": repr(model),
+        "model": f"{type(model).__module__}.{type(model).__qualname__}",
         "bounds": (lower, upper),
         "active_bounds": np.zeros((nfits, model.nparams), bool),
     }

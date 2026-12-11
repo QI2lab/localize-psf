@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "localize_psf"
-version = "0.3.2"
+version = "0.3.3"
 description = "Localization and PSF fitting for three-dimensional microscopy."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -33,8 +33,13 @@ gpu = [
 example = [
   "yaozarrs[io,write-tensorstore] @ git+https://github.com/imaging-formats/yaozarrs.git@main",
   "ufish @ git+https://github.com/QI2lab/U-FISH.git@12081e34dbcb782d92a49dec20820acc8cabd73f",
-  "torch==2.9.0; sys_platform == 'win32'",
-  "torch; sys_platform != 'win32'",
+  # U-FISH declares onnx (the model format), but leaves the inference runtime to consumers.
+  # Keep the CUDA 12/cuDNN 9 runtime aligned with our CUDA PyTorch distribution.
+  "onnxruntime-gpu[cuda,cudnn]>=1.21,<1.26; sys_platform == 'linux' or sys_platform == 'win32'",
+  "onnxruntime>=1.21,<1.26; sys_platform != 'linux' and sys_platform != 'win32'",
+  # Preserve CUDA 12 compatibility for installers that only use wheel metadata.
+  "torch==2.9.0; sys_platform == 'linux' or sys_platform == 'win32'",
+  "torch; sys_platform != 'linux' and sys_platform != 'win32'",
   "typer>=0.16,<1",
   "pyarrow>=18",
   "pandas",
@@ -57,6 +62,13 @@ torch = [
   {index = "pytorch-cu129", extra = "example", marker = "sys_platform == 'linux' or sys_platform == 'win32'"},
 ]
 
+# Release automation publishes these tested artifacts, then pins their actual
+# release URLs and SHA256 digests above and regenerates uv.lock on this branch.
+[tool.localize-psf.gpufit-wheels]
+release-tag = "gpufit-wheels-v1.2.0-r2"
+linux-wheel = "pygpufit-1.2.0-py3-none-manylinux_2_28_x86_64.whl"
+windows-wheel = "pygpufit-1.2.0-py3-none-win_amd64.whl"
+
 [[tool.uv.index]]
 name = "pytorch-cu129"
 url = "https://download.pytorch.org/whl/cu129"
@@ -73,7 +85,7 @@ packages = ["localize_psf"]
 allow-direct-references = true
 
 [tool.hatch.build.targets.sdist]
-include = ["localize_psf", "build_support", "tests", "docs", "scripts", "examples/localize_ufish_prior.py", "examples/localize_ufish_prior.md", "examples/localize_ufish_prior.json", "examples/localization.json", "README.md", "LICENSE", "pyproject.toml", "uv.lock", ".python-version"]
+only-include = ["localize_psf", "build_support", "tests", "docs", "scripts", "examples/localize_ufish_prior.py", "examples/localize_ufish_prior.md", "examples/localize_ufish_prior.json", "examples/localization.json", "README.md", "LICENSE", "pyproject.toml", "uv.lock", ".python-version"]
 exclude = ["docs/_*", "docs/_build", "build_support/**/_build_tools/**"]
 
 [tool.pytest.ini_options]

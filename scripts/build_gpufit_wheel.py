@@ -28,9 +28,7 @@ def main() -> None:
         text=True,
     ).stdout.strip()
     if revision != arguments.revision:
-        raise RuntimeError(
-            f"GPUfit source {revision} does not match pin {arguments.revision}."
-        )
+        raise RuntimeError(f"GPUfit source {revision} does not match pin {arguments.revision}.")
     status = subprocess.run(
         ["git", "-C", str(source), "status", "--porcelain"],
         check=True,
@@ -71,7 +69,8 @@ def main() -> None:
         env=environment,
     )
 
-    wheels = list(output.glob("*.whl"))
+    # A repeated Linux build may already have its previously audited wheel.
+    wheels = list(output.glob("*-linux_x86_64.whl" if sys.platform == "linux" else "*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected one GPUfit wheel, found {len(wheels)}.")
     expected_tags = {"linux": "linux_x86_64", "win32": "win_amd64"}
@@ -82,6 +81,30 @@ def main() -> None:
     pattern = rf"pygpufit-1\.2\.0-py3-none-{re.escape(platform_tag)}\.whl"
     if re.fullmatch(pattern, wheels[0].name) is None:
         raise RuntimeError(f"Unexpected GPUfit wheel tag: {wheels[0].name}")
+    if sys.platform == "linux":
+        # Audit the compiled ELF dependencies before advertising the portable ABI.
+        # Mint 21.3 / Ubuntu 22.04 provides glibc 2.35; this baseline also supports
+        # other glibc >= 2.28 distributions without a separate distro selector.
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "auditwheel",
+                "repair",
+                "--plat",
+                "manylinux_2_28_x86_64",
+                "--only-plat",
+                "--wheel-dir",
+                str(output),
+                str(wheels[0]),
+            ],
+            check=True,
+            env=environment,
+        )
+        portable = output / "pygpufit-1.2.0-py3-none-manylinux_2_28_x86_64.whl"
+        if not portable.is_file():
+            raise RuntimeError("The audited manylinux_2_28 GPUfit wheel was not produced.")
+        wheels[0].unlink()
 
 
 if __name__ == "__main__":

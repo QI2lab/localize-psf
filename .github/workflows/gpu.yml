@@ -2,9 +2,15 @@ name: CUDA builds and wheels
 
 on:
   push:
+    branches: [main]
+    tags: ['gpufit-wheels-*']
   pull_request:
   workflow_dispatch:
     inputs:
+      publish_release:
+        description: Publish the pyproject GPUfit release and update this branch's dependency pins
+        type: boolean
+        default: false
       run_gpu_tests:
         description: Run numerical tests on a self-hosted Linux GPU runner
         type: boolean
@@ -15,11 +21,15 @@ permissions:
 
 jobs:
   cuda-build:
-    name: CUDA source build (${{ matrix.os }})
+    name: CUDA source build (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        include:
+          - os: ubuntu-22.04
+            target: Ubuntu 22.04 / Mint 21.3, CUDA 12.9, sm_86
+          - os: windows-2022
+            target: Windows x64, CUDA 12.8
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -58,6 +68,17 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/setup_windows_msvc.ps1
       - run: uv lock --check
+      - name: Check the Ubuntu 22.04 userspace baseline
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          uv run --no-project --python 3.12.10 python - <<'PY'
+          import platform
+          release = platform.freedesktop_os_release()
+          assert release["ID"] == "ubuntu" and release["VERSION_ID"] == "22.04", release
+          assert platform.libc_ver() == ("glibc", "2.35"), platform.libc_ver()
+          print(release["PRETTY_NAME"], platform.libc_ver())
+          PY
       - name: Build the universal-Python GPUfit platform wheel
         shell: pwsh
         run: |
@@ -77,6 +98,7 @@ jobs:
         run: >-
           uv run --locked --extra gpu --no-sync pytest -q
           -m unit tests/test_gpu_build_support.py tests/test_gpufit_build.py
+          tests/test_gpufit_release.py
       - name: Record wheel digest
         shell: pwsh
         run: |
@@ -94,25 +116,90 @@ jobs:
           retention-days: 14
 
   release-wheels:
-    name: Publish tagged GPUfit wheels
-    if: startsWith(github.ref, 'refs/tags/gpufit-wheels-')
+    name: Publish and pin versioned GPUfit wheels
+    if: >-
+      startsWith(github.ref, 'refs/tags/gpufit-wheels-') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     needs: cuda-build
     runs-on: ubuntu-24.04
+    concurrency:
+      group: gpufit-wheel-release
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+        with:
+          version: '0.12.3'
+          python-version: '3.12.10'
+          enable-cache: false
+      - name: Resolve the declared release and its source branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          release_tag=$(uv run --no-project --python 3.12.10 python - <<'PY'
+          import tomllib
+          from pathlib import Path
+          project = tomllib.loads(Path("pyproject.toml").read_text())
+          print(project["tool"]["localize-psf"]["gpufit-wheels"]["release-tag"])
+          PY
+          )
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$release_tag" ]]; then
+            echo "The pushed tag must match the release tag declared in pyproject.toml." >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            release_branch="$GITHUB_REF_NAME"
+          else
+            mapfile -t branches < <(git for-each-ref --points-at="$GITHUB_SHA" \
+              --format='%(refname:strip=3)' refs/remotes/origin | sed '/^HEAD$/d')
+            if [[ "$(git rev-parse "refs/remotes/origin/$DEFAULT_BRANCH")" == "$GITHUB_SHA" ]]; then
+              release_branch="$DEFAULT_BRANCH"
+            elif [[ "${#branches[@]}" == 1 ]]; then
+              release_branch="${branches[0]}"
+            else
+              echo "Cannot determine the release branch; dispatch this workflow from that branch." >&2
+              exit 1
+            fi
+          fi
+          if [[ "$(git rev-parse "refs/remotes/origin/$release_branch")" != "$GITHUB_SHA" ]]; then
+            echo "The release branch has changed; build its current commit before publishing." >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$release_tag" >> "$GITHUB_ENV"
+          echo "RELEASE_BRANCH=$release_branch" >> "$GITHUB_ENV"
       - name: Download GPUfit wheels
         uses: actions/download-artifact@v4
         with:
           pattern: pygpufit-*
           path: wheelhouse
           merge-multiple: true
+      - name: Verify the artifacts and prepare their exact dependency pins
+        run: >-
+          uv run --no-project --python 3.12.10 python scripts/pin_gpufit_release.py
+          --tag "$RELEASE_TAG" --wheelhouse wheelhouse
       - name: Publish versioned release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          gh release create "$GITHUB_REF_NAME" wheelhouse/*
-          --generate-notes --verify-tag --repo "$GITHUB_REPOSITORY"
+          gh release create "$RELEASE_TAG" wheelhouse/*
+          --generate-notes --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+      - name: Lock and validate the published wheel dependencies
+        run: |
+          uv lock
+          uv lock --check
+          uv build --wheel
+      - name: Commit the release dependency pins to the source branch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add pyproject.toml uv.lock
+          git commit -m "build: pin GPUfit wheels from $RELEASE_TAG"
+          git push origin "HEAD:refs/heads/$RELEASE_BRANCH"
+          echo "Published $RELEASE_TAG and pinned its wheels on $RELEASE_BRANCH." >> "$GITHUB_STEP_SUMMARY"
 
   gpu-tests:
     name: CUDA numerical tests
@@ -131,8 +218,27 @@ jobs:
           version: '0.12.3'
           python-version: '3.12.10'
           enable-cache: false
-      - run: uv sync --locked --extra gpu --group test-cpu
+      - name: Download this run's portable Linux GPUfit wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: pygpufit-Linux-x64
+          path: wheelhouse
+      - name: Verify the built wheel's digest
+        working-directory: wheelhouse
+        run: sha256sum --check SHA256SUMS-linux-x86_64
+      - name: Install inference dependencies and this run's GPUfit build
+        run: |
+          uv sync --locked --extra gpu --extra example --group test-cpu --no-install-package pygpufit
+          uv pip install --no-deps wheelhouse/pygpufit-1.2.0-py3-none-manylinux_2_28_x86_64.whl
+      - name: Validate the installed compiled ABI and Ampere target
+        env:
+          LOCALIZE_PSF_REQUIRE_NATIVE_ABI: '1'
+        run: uv run --locked --no-sync pytest -q tests/test_gpufit_build.py
       - name: Run production CUDA unit and integration tests
         run: >-
           uv run --locked --no-sync pytest -q
           -m "(unit or integration) and gpu and not example and not monte_carlo"
+      - name: Run real CPU and CUDA U-FISH inference integrations
+        run: >-
+          uv run --locked --no-sync pytest -q -m example
+          tests/test_ufish_inference.py tests/test_gaussian_model_selection.py

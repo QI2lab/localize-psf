@@ -3,7 +3,62 @@
 import numpy as np
 import pytest
 
+from localize_psf.localize import prepare_rois
+
 pytestmark = [pytest.mark.integration, pytest.mark.cpu, pytest.mark.example]
+
+
+@pytest.fixture
+def tiff_positions(tmp_path):
+    import tifffile
+
+    shape, spacing = (2, 2, 3, 11, 13), (0.2, 0.11, 0.13)
+    origins = [(-1.3, 2, -3), (0.5, -4, 7)]
+    counts = [
+        np.arange(np.prod(shape), dtype=np.uint16).reshape(shape) + p * 10000 for p in range(2)
+    ]
+    path = tmp_path / "positions.ome.tif"
+    planes = [z for _, _, z in np.ndindex(shape[:3])]
+    with tifffile.TiffWriter(path, ome=True) as stored:
+        for position, (image, origin) in enumerate(zip(counts, origins, strict=True)):
+            stored.write(
+                image,
+                photometric="minisblack",
+                metadata={
+                    "axes": "TCZYX",
+                    "Name": f"position-{position}",
+                    "PhysicalSizeZ": spacing[0],
+                    "PhysicalSizeY": spacing[1],
+                    "PhysicalSizeX": spacing[2],
+                    "Channel": {"Name": [f"p{position}-c0", f"p{position}-c1"]},
+                    "Plane": {
+                        "PositionZ": [origin[0] + z * spacing[0] for z in planes],
+                        "PositionY": [origin[1]] * len(planes),
+                        "PositionX": [origin[2]] * len(planes),
+                    },
+                },
+            )
+    return path, counts, spacing, origins
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_ome_tiff_position_preserves_its_counts_and_calibration(
+    localization, tiff_positions, position
+):
+    path, counts, spacing, origins = tiff_positions
+    data, geometry = localization.open_image(str(path), series=position)
+    np.testing.assert_array_equal(data, counts[position])
+    np.testing.assert_allclose(geometry["voxel_size_zyx_um"], spacing)
+    np.testing.assert_allclose(geometry["origin_zyx_um"], origins[position])
+    assert geometry["series"] == position
+    assert geometry["channel_names"] == [f"p{position}-c0", f"p{position}-c1"]
+
+
+@pytest.mark.parametrize("position", [None, -1, 2])
+def test_ome_tiff_requires_an_unambiguous_valid_position(localization, tiff_positions, position):
+    path, *_ = tiff_positions
+    with pytest.raises(ValueError, match="select series|outside the file"):
+        localization.open_image(str(path), series=position)
 
 
 def test_ome_tiff_axis_order_channels_units_and_translations(localization, tmp_path):
@@ -47,7 +102,10 @@ def test_ome_tiff_axis_order_channels_units_and_translations(localization, tmp_p
     np.testing.assert_array_equal(data[1, 1], counts[1, :, 1])
 
 
-def test_ome_zarr_highest_resolution_transforms_and_spatial_axis_order(localization, tmp_path):
+@pytest.mark.parametrize("crop", [None, (1, 4, 2, 15, 3, 16)])
+def test_ome_zarr_highest_resolution_transforms_and_spatial_axis_order(
+    localization, tmp_path, crop
+):
     from yaozarrs import DimSpec, v05
     from yaozarrs.write.v05 import write_image
 
@@ -86,10 +144,26 @@ def test_ome_zarr_highest_resolution_transforms_and_spatial_axis_order(localizat
             channel=1,
             schema_version=1,
             psf_diagnostics=False,
+            crop_zyx_px=crop,
         ),
     )
     assert keys == ((0, 0), (0, 1), (1, 0), (1, 1))
-    np.testing.assert_array_equal(np.asarray(data[1, 1]), counts[1, 1].transpose(2, 0, 1))
+    expected = counts[1, 1].transpose(2, 0, 1)
+    if crop is not None:
+        expected = expected[
+            tuple(slice(start, stop) for start, stop in zip(crop[::2], crop[1::2], strict=True))
+        ]
+        assert data.domain.origin == (0, 0, 0, 0, 0)
+    np.testing.assert_array_equal(np.asarray(data[1, 1]), expected)
+
+
+@pytest.mark.parametrize("crop", [(0, 6, 0, 7, 0, 9), (0, 5, 0, 8, 0, 9), (0, 5, 0, 7, 0, 10)])
+def test_batch_crop_must_fit_source_dimensions(localization, crop):
+    with pytest.raises(ValueError, match="Batch crop exceeds"):
+        localization._prepare_data(
+            np.zeros((5, 7, 9), np.float32),
+            dict(axes="zyx", batch_axes=True, psf_diagnostics=False, crop_zyx_px=crop),
+        )
 
 
 @pytest.mark.parametrize("axes", ["tczyx", "tcyxz"])
@@ -130,7 +204,7 @@ def test_lazy_roi_reads_skip_unselected_chunks(
     assert isinstance(data, ts.TensorStore)
     rois = np.array(roi_bounds)
     coords = localization.get_coords(shape[-3:], (0.2, 0.1, 0.15), origin=(-4, 2, -3))
-    values, coordinates, sizes = localization.prepare_rois(data[timepoint, channel], coords, rois)
+    values, coordinates, sizes = prepare_rois(data[timepoint, channel], coords, rois)
     expected = counts.transpose(tuple(axes.index(a) for a in "tczyx"))
     for i, roi in enumerate(rois):
         region = tuple(slice(int(start), int(stop)) for start, stop in roi.reshape(3, 2))

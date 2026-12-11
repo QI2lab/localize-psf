@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 DEFAULT_PSF_ROI_SIZE_PX: tuple[int, int, int] = (11, 21, 21)
 
+type GaussianModel = Literal["2d_symmetric", "2d_asymmetric", "3d", "3d_tilted"]
+
 Positive = Annotated[float, Field(gt=0)]
 
 
@@ -96,7 +98,7 @@ class LocalizationConfig(BaseModel):
     input_uri: str = ""
     source_layer: str = ""
     fit_model: Literal["2d", "3d"] = "3d"
-    psf_model: Literal["gaussian", "tilted_gaussian"] = "gaussian"
+    psf_model: Literal["gaussian", "asymmetric_gaussian", "tilted_gaussian"] = "gaussian"
     psf_tilt_yz_rad: float | None = Field(
         default=None,
         ge=-pi / 2,
@@ -134,6 +136,10 @@ class LocalizationConfig(BaseModel):
     refractive_index: Positive = 1.4
     relative_sigma_range: tuple[Positive, Positive] = (0.5, 2)
     batch_axes: bool = True
+    crop_zyx_px: tuple[int, int, int, int, int, int] | None = Field(
+        default=None,
+        description="Spatial batch crop in source pixels: [z_start, z_stop, y_start, y_stop, x_start, x_stop], with exclusive stops. Applied to every selected timepoint/channel before detection and fitting. Null processes the full spatial image; saved positions retain source coordinates.",
+    )
     timepoint: int = Field(default=0, ge=0)
     channel: int = Field(default=0, ge=0)
     preview: PreviewSettings = Field(default_factory=PreviewSettings)
@@ -150,6 +156,16 @@ class LocalizationConfig(BaseModel):
     )
     provenance: dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("crop_zyx_px")
+    @classmethod
+    def validate_batch_crop(
+        cls, value: tuple[int, int, int, int, int, int] | None
+    ) -> tuple[int, int, int, int, int, int] | None:
+        """Reuse the preview's nonnegative, half-open ZYX bounds contract."""
+        if value is not None:
+            PreviewSettings(crop_zyx_px=value)
+        return value
+
     @field_validator("schema_version", mode="before")
     @classmethod
     def validate_version(cls, value: object) -> int:
@@ -163,6 +179,8 @@ class LocalizationConfig(BaseModel):
         """Keep the native model contract and physical parameter domains explicit."""
         if self.psf_model == "tilted_gaussian" and self.fit_model != "3d":
             raise ValueError("Tilted Gaussian fitting requires 3D data")
+        if self.psf_model == "asymmetric_gaussian" and self.fit_model != "2d":
+            raise ValueError("Asymmetric Gaussian fitting requires 2D data")
         if set(self.fit_parameters) != {"amp", "cx", "cy", "cz", "sxy", "sz", "bg"}:
             raise ValueError("Fit parameters must match the upstream Gaussian model")
         for name in ("amp", "bg", "sxy", "sz"):

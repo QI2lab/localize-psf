@@ -7,26 +7,37 @@ so that both the [mcSIM code](https://github.com/QI2lab/mcSIM) and the
 
 ## Installation
 
-In an active Python environment, clone the repository and install:
+Clone the repository and install its locked environment:
 
 ```bash
 git clone https://github.com/QI2lab/localize-psf.git
 cd localize-psf
-uv pip install ".[gpu,example]"
+uv sync --locked --extra gpu --extra example
 ```
 
-## Usage
+## Programmatic usage
 
-Run batch localization on an OME-Zarr store or OME-TIFF using a JSON
-configuration. The highest resolution is selected automatically:
+**Config requirements:** OME-Zarr/OME-TIFF and calibrated `LocalizationConfig`
+JSON, saved from Python or exported by napari-localize-psf.
 
-```bash
-python -m localize_psf.batch image.ome.zarr --metadata localization.json --output-dir results
+**Options:** `model="3d"`, `"2d_symmetric"`, `"2d_asymmetric"` or `"3d_tilted"`;
+`ufish_weights` selects the detection model.
+
+```python
+from localize_psf.config import LocalizationConfig
+from localize_psf.localization_io import run_localization, save_localizations
+
+config = LocalizationConfig.load("localization.json")
+result = run_localization("spots.ome.zarr", config, model="3d")
+parameters = result["fit_results"]["fit_params"]
+save_localizations(result, "results", export_trackpy=True)
 ```
 
-Start with [localization.json](examples/localization.json), or configure settings
-interactively with [napari-localize-psf](https://github.com/QI2lab/napari-localize-psf).
-Localizations are saved as Parquet files in the output directory.
+See [programmatic examples](examples/localize_ufish_prior.md) for U-FISH weights,
+separate detection/fitting, bounds, file input and result export.
+Batch examples cover [timepoints](examples/localize_ufish_prior.md#batch-all-timepoints),
+[OME-Zarr positions](examples/localize_ufish_prior.md#batch-ome-zarr-positions) and
+[OME-TIFF positions](examples/localize_ufish_prior.md#batch-ome-tiff-positions).
 
 # Examples
 Scripts illustrating example usage of localize-psf are available in [examples](examples).
