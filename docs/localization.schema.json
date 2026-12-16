@@ -112,6 +112,20 @@
           "title": "Axes",
           "type": "string"
         },
+        "position": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Zero-based position of the selected preview image.",
+          "title": "Position"
+        },
         "timepoint": {
           "default": 0,
           "minimum": 0,

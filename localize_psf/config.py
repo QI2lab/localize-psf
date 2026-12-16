@@ -49,6 +49,9 @@ class PreviewSettings(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     axes: str = "zyx"
+    position: int | None = Field(
+        default=None, ge=0, description="Zero-based position of the selected preview image."
+    )
     timepoint: int = Field(default=0, ge=0)
     channel: int = Field(default=0, ge=0)
     z_plane: int = Field(default=0, ge=0)
