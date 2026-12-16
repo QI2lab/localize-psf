@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from itertools import product
 from os import PathLike, fsync
 from pathlib import Path
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from pandas import DataFrame
     from pyarrow import RecordBatchReader, Table
     from tensorstore import TensorStore
+    from yaozarrs import ZarrGroup, v05
     from yaozarrs.v05 import Multiscale
 
 _TRACKPY_SOURCE_COLUMNS = (
@@ -103,13 +105,7 @@ def _spatial_metadata(multiscale: Multiscale, calibration: Mapping | None = None
         raise ValueError(
             "Source spatial units require explicit voxel sizes and origins in micrometers"
         )
-    from yaozarrs import convert_version
-
-    # yaozarrs folds image-level transforms into its native dataset models.
-    dataset = convert_version(convert_version(multiscale, "0.6"), "0.5").datasets[0]
-    scale = dataset.scale_transform.scale
-    translation = dataset.translation_transform
-    origin = translation.translation if translation is not None else np.zeros(len(names))
+    scale, origin = ome_zarr_image_transform(multiscale)
     factors = [
         _MICROMETERS_PER_UNIT[multiscale.axes[i].unit] if i is not None else 1 for i in indices
     ]
@@ -117,6 +113,18 @@ def _spatial_metadata(multiscale: Multiscale, calibration: Mapping | None = None
         axes="".join(names),
         voxel_size_zyx_um=np.array([scale[i] if i is not None else 1 for i in indices]) * factors,
         origin_zyx_um=np.array([origin[i] if i is not None else 0 for i in indices]) * factors,
+    )
+
+
+def ome_zarr_image_transform(multiscale: Multiscale) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Return the highest-resolution scale and origin in the stored axis units."""
+    from yaozarrs import convert_version
+
+    # yaozarrs folds image-level transforms into its native dataset models.
+    dataset = convert_version(convert_version(multiscale, "0.6"), "0.5").datasets[0]
+    translation = dataset.translation_transform
+    return tuple(dataset.scale_transform.scale), (
+        tuple(translation.translation) if translation is not None else (0.0,) * multiscale.ndim
     )
 
 
@@ -145,8 +153,56 @@ def ome_zarr_image_paths(source: str) -> list[str]:
     raise ValueError("Input must identify an OME-Zarr image or bioformats2raw collection")
 
 
+def open_ome_zarr_group(source: str) -> tuple[ZarrGroup, v05.Image]:
+    """Open one image group with yaozarrs and normalize its OME metadata to v0.5."""
+    from yaozarrs import convert_version, open_group, v05
+
+    group = open_group(source)
+    image = convert_version(group.ome_metadata(), "0.5")
+    if not isinstance(image, v05.Image) or len(image.multiscales) != 1:
+        raise ValueError("Input must identify a single OME-Zarr image group")
+    return group, image
+
+
+@dataclass(frozen=True)
+class ImagePosition:
+    """One source image, optionally selected by TIFF series and leading P index."""
+
+    uri: str
+    series: int | None = None
+    position: int | None = None
+
+
+def ome_image_positions(source: str) -> list[ImagePosition]:
+    """Enumerate Bio-Formats image groups or TIFF positions without reading pixels."""
+    if not source.lower().endswith((".tif", ".tiff")):
+        return [ImagePosition(uri) for uri in ome_zarr_image_paths(source)]
+
+    import tifffile
+
+    with tifffile.TiffFile(source) as stored:
+        if not stored.is_ome:
+            raise ValueError("Input must be OME-TIFF")
+        positions = []
+        for index, series in enumerate(stored.series):
+            if series.axes.startswith("P"):
+                positions.extend(ImagePosition(source, index, p) for p in range(series.shape[0]))
+            else:
+                positions.append(ImagePosition(source, index))
+    return positions
+
+
+def position_output_dir(root: Path, index: int) -> Path:
+    """Name a batch subfolder by the zero-based position in stored order."""
+    return root / f"position_{index:03d}"
+
+
 def open_image(
-    source: str, calibration: Mapping | None = None, *, series: int | None = None
+    source: str,
+    calibration: Mapping | None = None,
+    *,
+    series: int | None = None,
+    position: int | None = None,
 ) -> tuple[np.ndarray | TensorStore, dict[str, Any]]:
     """Open the highest-resolution image while preserving its stored axis order.
 
@@ -160,6 +216,8 @@ def open_image(
         Explicit ``voxel_size_zyx_um`` and ``origin_zyx_um`` in micrometers.
     series : int, optional
         Zero-based OME-TIFF image/position. Required for multi-image TIFFs.
+    position : int, optional
+        Zero-based index within an OME-TIFF series with a leading P dimension.
 
     Returns
     -------
@@ -176,17 +234,12 @@ def open_image(
         be represented by the fitter's axis-aligned coordinate system.
     """
     if not source.lower().endswith((".tif", ".tiff")):
-        if series is not None:
-            raise ValueError("Select OME-Zarr positions by image group path, not series")
-        from yaozarrs import convert_version, open_group, v05
-
+        if series is not None or position is not None:
+            raise ValueError("Select OME-Zarr positions by image group path")
         paths = ome_zarr_image_paths(source)
         if len(paths) != 1:
             raise ValueError(f"Collection has {len(paths)} images; pass an image group path")
-        group = open_group(paths[0])
-        image = convert_version(group.ome_metadata(), "0.5")
-        if not isinstance(image, v05.Image) or len(image.multiscales) != 1:
-            raise ValueError("Input must identify a single OME-Zarr image group")
+        group, image = open_ome_zarr_group(paths[0])
         multiscale = image.multiscales[0]
         metadata = _spatial_metadata(multiscale, calibration)
         metadata["source_metadata"] = image.model_dump(mode="json", by_alias=True)
@@ -196,6 +249,20 @@ def open_image(
                 metadata[name] = group.attrs[name]
         return group[multiscale.datasets[0].path].to_tensorstore(), metadata
 
+    levels, metadata = open_ome_tiff(source, series=series, position=position)
+    return levels[0], metadata
+
+
+def open_ome_tiff(
+    source: str, *, series: int | None = None, position: int | None = None, pyramid: bool = False
+) -> tuple[list[np.ndarray], dict[str, Any]]:
+    """Read one OME-TIFF position and its stored calibration with tifffile.
+
+    Return memory-mapped arrays from highest resolution to lowest. Read only the
+    highest resolution by default. Axes contain the selected image dimensions
+    after removing any leading P index. Present physical size tags identify the
+    spatial axes with stored calibration.
+    """
     import tifffile
 
     # tifffile owns OME XML parsing, series axes, pyramid levels and decoding.
@@ -212,8 +279,17 @@ def open_image(
         if isinstance(image, list):
             image = image[index]
         pixels = image["Pixels"]
-        selected = stored.series[index].levels[0]
+        levels = stored.series[index].levels
+        selected = levels[0]
         axes = selected.axes.lower()
+        if axes.startswith("p"):
+            if position is None and selected.shape[0] == 1:
+                position = 0
+            if type(position) is not int or not 0 <= position < selected.shape[0]:
+                raise ValueError("Select a valid position in the leading OME-TIFF P dimension")
+            axes = axes[1:]
+        elif position is not None:
+            raise ValueError("Position selection requires a leading OME-TIFF P dimension")
         spacing = np.array(
             [
                 float(pixels.get("PhysicalSize" + a, 1))
@@ -225,11 +301,24 @@ def open_image(
         planes = pixels.get("Plane", [])
         if isinstance(planes, dict):
             planes = [planes]
+        if position is not None and planes:
+            # The OME T/C/Z indices precede tifffile's modulo-axis expansion.
+            # Each leading P index occupies a contiguous block of image planes.
+            order = pixels["DimensionOrder"][2:][::-1]
+            sizes = [int(pixels["Size" + axis]) for axis in order]
+            planes_per_position = int(np.prod(sizes)) // selected.shape[0]
+            planes = [
+                plane
+                for plane in planes
+                if np.ravel_multi_index([int(plane["The" + a]) for a in order], sizes)
+                // planes_per_position
+                == position
+            ]
         for i, axis in enumerate("ZYX"):
             translations = [
                 float(p["Position" + axis])
                 * _MICROMETERS_PER_UNIT[p.get("Position" + axis + "Unit", "µm")]
-                - (int(p.get("TheZ", 0)) * spacing[0] if axis == "Z" else 0)
+                - (int(p.get("TheZ", 0)) * spacing[0] if axis == "Z" and "z" in axes else 0)
                 for p in planes
                 if "Position" + axis in p
             ]
@@ -245,10 +334,18 @@ def open_image(
             series=index,
             voxel_size_zyx_um=spacing,
             origin_zyx_um=origin,
+            calibrated_axes="".join(a for a in "zyx" if "PhysicalSize" + a.upper() in pixels),
             source_metadata=ome,
             channel_names=[c.get("Name", c.get("ID")) for c in channel_metadata],
         )
-        return selected.asarray(out="memmap"), metadata
+        if "TimeIncrement" in pixels:
+            metadata["time_scale"] = float(pixels["TimeIncrement"])
+            metadata["time_unit"] = pixels.get("TimeIncrementUnit", "s")
+        data = [level.asarray(out="memmap") for level in (levels if pyramid else levels[:1])]
+        if position is not None:
+            metadata["position"] = position
+            data = [level[position] for level in data]
+        return data, metadata
 
 
 def prepare_volume(
@@ -421,6 +518,7 @@ def run_localization(
     ufish_weights: str | PathLike[str] | None = None,
     model: GaussianModel | None = None,
     series: int | None = None,
+    position: int | None = None,
 ) -> LocalizationResult:
     """Load/select data and run core localization, optionally saving centroid checkpoints.
 
@@ -428,7 +526,7 @@ def run_localization(
     unversioned metadata is unsupported. The numerical entry point is
     workflow.localize_ufish_prior; this adapter adds readers, crop/axis selection,
     checkpoint reuse and the metadata needed by file exports.
-    ``series`` selects a zero-based OME-TIFF position.
+    ``series`` and ``position`` select an OME-TIFF series and leading P index.
     """
     from localize_psf.workflow import _override_parameters, fit_candidates
 
@@ -442,7 +540,7 @@ def run_localization(
     source = None
     if isinstance(data, (str, PathLike)):
         source = str(data) if "://" in str(data) else str(Path(data).resolve())
-        data, stored = open_image(source, supplied, series=series)
+        data, stored = open_image(source, supplied, series=series, position=position)
         metadata.update(
             {
                 name: value
@@ -453,8 +551,8 @@ def run_localization(
         geometry = {name: tuple(metadata[name]) for name in ("voxel_size_zyx_um", "origin_zyx_um")}
         config = LocalizationConfig.model_validate(config.model_dump() | geometry)
         metadata["input_uri"] = source
-    elif series is not None:
-        raise ValueError("Series selection requires an OME-TIFF filename")
+    elif series is not None or position is not None:
+        raise ValueError("Series or position selection requires an OME-TIFF filename")
     data, keys = _prepare_data(data, metadata)
     spacing = np.asarray(config.voxel_size_zyx_um)
     origin = np.asarray(config.origin_zyx_um)
@@ -579,6 +677,8 @@ def _detect_centroids(
             + (";edge-projected-footprint-v1" if config.exclude_edge_centroids else ""),
         )
 
+        if "position" in metadata:
+            identity["position"] = metadata["position"]
         checkpoint = Path(output_dir) / "centroids.parquet"
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
         schema = pa.schema(
@@ -1017,11 +1117,14 @@ app = typer.Typer(add_completion=False, no_args_is_help=True)
 
 @app.command()
 def cli(
-    data: str = typer.Argument(..., help="Single OME-Zarr image group or OME-TIFF"),
+    data: str = typer.Argument(..., help="OME-Zarr image or Bio-Formats collection, or OME-TIFF"),
     output_dir: Path = typer.Option(..., "--output-dir"),
     metadata_path: Path = typer.Option(..., "--metadata", exists=True, dir_okay=False),
     export_trackpy: bool = typer.Option(
         False, "--export-trackpy", help="Also write converged fits to trackpy.parquet"
+    ),
+    all_positions: bool = typer.Option(
+        False, "--all-positions", help="Use stored calibration and save each position separately"
     ),
 ) -> None:
     """Localize an OME-Zarr or OME-TIFF image with optional static PSF calibration.
@@ -1036,6 +1139,8 @@ def cli(
         JSON file containing optical parameters and localization settings.
     export_trackpy : bool, optional
         Also export converged fits to ``trackpy.parquet``.
+    all_positions : bool, optional
+        Process every position with the same settings and its own stored calibration.
 
     Returns
     -------
@@ -1050,16 +1155,26 @@ def cli(
     # Read the settings and run localization.
     try:
         metadata = json.loads(metadata_path.read_text("utf-8"))
-        result = run_localization(data, metadata, output_dir=output_dir)
+        sources = ome_image_positions(data) if all_positions else [ImagePosition(data)]
+        if all_positions:
+            metadata.pop("voxel_size_zyx_um", None)
+            metadata.pop("origin_zyx_um", None)
+        for index, source in enumerate(sources):
+            output = position_output_dir(output_dir, index) if all_positions else output_dir
+            result = run_localization(
+                source.uri,
+                metadata,
+                output_dir=output,
+                series=source.series,
+                position=source.position,
+            )
+            save_localizations(result, output, export_trackpy=export_trackpy)
+            typer.echo(
+                f"Converged {result['fit_results']['success'].sum()} / "
+                f"{len(result['candidate_centroids_zyx_px'])} candidates. Saved {output}"
+            )
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
-
-    # Write the requested tables and optional calibration diagnostics.
-    save_localizations(result, output_dir, export_trackpy=export_trackpy)
-    typer.echo(
-        f"Converged {result['fit_results']['success'].sum()} / "
-        f"{len(result['candidate_centroids_zyx_px'])} candidates; saved {output_dir}"
-    )
 
 
 if __name__ == "__main__":
