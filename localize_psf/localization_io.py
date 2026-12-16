@@ -249,6 +249,20 @@ def open_image(
                 metadata[name] = group.attrs[name]
         return group[multiscale.datasets[0].path].to_tensorstore(), metadata
 
+    levels, metadata = open_ome_tiff(source, series=series, position=position)
+    return levels[0], metadata
+
+
+def open_ome_tiff(
+    source: str, *, series: int | None = None, position: int | None = None, pyramid: bool = False
+) -> tuple[list[np.ndarray], dict[str, Any]]:
+    """Read one OME-TIFF position and its stored calibration with tifffile.
+
+    Return memory-mapped arrays from highest resolution to lowest. Read only the
+    highest resolution by default. Axes contain the selected image dimensions
+    after removing any leading P index. Present physical size tags identify the
+    spatial axes with stored calibration.
+    """
     import tifffile
 
     # tifffile owns OME XML parsing, series axes, pyramid levels and decoding.
@@ -265,7 +279,8 @@ def open_image(
         if isinstance(image, list):
             image = image[index]
         pixels = image["Pixels"]
-        selected = stored.series[index].levels[0]
+        levels = stored.series[index].levels
+        selected = levels[0]
         axes = selected.axes.lower()
         if axes.startswith("p"):
             if position is None and selected.shape[0] == 1:
@@ -319,16 +334,17 @@ def open_image(
             series=index,
             voxel_size_zyx_um=spacing,
             origin_zyx_um=origin,
+            calibrated_axes="".join(a for a in "zyx" if "PhysicalSize" + a.upper() in pixels),
             source_metadata=ome,
             channel_names=[c.get("Name", c.get("ID")) for c in channel_metadata],
         )
         if "TimeIncrement" in pixels:
             metadata["time_scale"] = float(pixels["TimeIncrement"])
             metadata["time_unit"] = pixels.get("TimeIncrementUnit", "s")
-        data = selected.asarray(out="memmap")
+        data = [level.asarray(out="memmap") for level in (levels if pyramid else levels[:1])]
         if position is not None:
             metadata["position"] = position
-            data = data[position]
+            data = [level[position] for level in data]
         return data, metadata
 
 
