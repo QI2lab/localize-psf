@@ -76,9 +76,24 @@ def test_ome_tiff_r_axis_positions_preserve_counts(localization, tmp_path):
         data, geometry = localization.open_image(
             source.uri, series=source.series, position=source.position
         )
+        assert not isinstance(data, np.ndarray)
         np.testing.assert_array_equal(data, counts[position])
         assert geometry["axes"] == "tyx"
         assert geometry["position"] == position
+        batch, keys = localization._prepare_data(
+            data,
+            dict(
+                geometry,
+                batch_axes=True,
+                psf_diagnostics=False,
+                crop_zyx_px=(0, 1, 1, 10, 2, 12),
+            ),
+        )
+        assert batch.shape == (3, 1, 1, 9, 10)
+        assert keys == tuple((timepoint, 0) for timepoint in range(3))
+        np.testing.assert_array_equal(
+            np.asarray(batch[0, 0, 0]), counts[position, 0, 1:10, 2:12]
+        )
 
 
 @pytest.mark.parametrize("position", [None, -1, 2])
