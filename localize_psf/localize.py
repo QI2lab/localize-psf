@@ -2261,9 +2261,9 @@ def autofit_psfs(imgs: np.ndarray,
 
     if saving:
         import zarr  # Optional legacy calibration-result format.
-        z = zarr.open(Path(save_dir) / "localization_results.zarr", "w")
+        z = zarr.open_group(Path(save_dir) / "localization_results.zarr", mode="w", zarr_format=2)
         for k, v in data.items():
             if v is not None:
-                z.array(k, v, compressor="none")
+                z.create_array(k, data=v, compressor=None)
 
     return data
