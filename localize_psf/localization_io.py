@@ -166,7 +166,7 @@ def open_ome_zarr_group(source: str) -> tuple[ZarrGroup, v05.Image]:
 
 @dataclass(frozen=True)
 class ImagePosition:
-    """One source image, optionally selected by TIFF series and leading P index."""
+    """One source image, optionally selected by TIFF series and leading P/R index."""
 
     uri: str
     series: int | None = None
@@ -185,7 +185,7 @@ def ome_image_positions(source: str) -> list[ImagePosition]:
             raise ValueError("Input must be OME-TIFF")
         positions = []
         for index, series in enumerate(stored.series):
-            if series.axes.startswith("P"):
+            if series.axes.startswith(("P", "R")):
                 positions.extend(ImagePosition(source, index, p) for p in range(series.shape[0]))
             else:
                 positions.append(ImagePosition(source, index))
@@ -217,7 +217,7 @@ def open_image(
     series : int, optional
         Zero-based OME-TIFF image/position. Required for multi-image TIFFs.
     position : int, optional
-        Zero-based index within an OME-TIFF series with a leading P dimension.
+        Zero-based index within an OME-TIFF series with a leading P or R dimension.
 
     Returns
     -------
@@ -274,22 +274,25 @@ def open_ome_tiff(
         index = 0 if series is None else series
         if type(index) is not int or not 0 <= index < len(stored.series):
             raise ValueError("Selected OME-TIFF series is outside the file")
-        ome = tifffile.xml2dict(stored.ome_metadata)["OME"]
-        image = ome["Image"]
-        if isinstance(image, list):
-            image = image[index]
-        pixels = image["Pixels"]
         levels = stored.series[index].levels
         selected = levels[0]
         axes = selected.axes.lower()
-        if axes.startswith("p"):
+        position_axis = axes.startswith(("p", "r"))
+        r_axis = axes.startswith("r")
+        if position_axis:
             if position is None and selected.shape[0] == 1:
                 position = 0
             if type(position) is not int or not 0 <= position < selected.shape[0]:
-                raise ValueError("Select a valid position in the leading OME-TIFF P dimension")
+                raise ValueError("Select a valid position in the leading OME-TIFF position axis")
             axes = axes[1:]
         elif position is not None:
-            raise ValueError("Position selection requires a leading OME-TIFF P dimension")
+            raise ValueError("Position selection requires a leading OME-TIFF position axis")
+        ome = tifffile.xml2dict(stored.ome_metadata)["OME"]
+        image = ome["Image"]
+        if isinstance(image, list):
+            image_index = position if r_axis and len(image) == selected.shape[0] else index
+            image = image[image_index]
+        pixels = image["Pixels"]
         spacing = np.array(
             [
                 float(pixels.get("PhysicalSize" + a, 1))
@@ -301,7 +304,7 @@ def open_ome_tiff(
         planes = pixels.get("Plane", [])
         if isinstance(planes, dict):
             planes = [planes]
-        if position is not None and planes:
+        if position is not None and planes and not r_axis:
             # The OME T/C/Z indices precede tifffile's modulo-axis expansion.
             # Each leading P index occupies a contiguous block of image planes.
             order = pixels["DimensionOrder"][2:][::-1]

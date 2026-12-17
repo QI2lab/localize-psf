@@ -54,6 +54,33 @@ def test_ome_tiff_position_preserves_its_counts_and_calibration(
     assert geometry["channel_names"] == [f"p{position}-c0", f"p{position}-c1"]
 
 
+def test_ome_tiff_r_axis_positions_preserve_counts(localization, tmp_path):
+    import tifffile
+
+    counts = np.stack(
+        [np.full((3, 11, 13), position, dtype=np.uint16) for position in range(2)]
+    )
+    path = tmp_path / "r-positions.ome.tif"
+    tifffile.imwrite(
+        path,
+        counts,
+        ome=True,
+        photometric="minisblack",
+        metadata={"axes": "RTYX", "PhysicalSizeY": 0.11, "PhysicalSizeX": 0.13},
+    )
+
+    positions = localization.ome_image_positions(str(path))
+
+    assert [(source.series, source.position) for source in positions] == [(0, 0), (0, 1)]
+    for position, source in enumerate(positions):
+        data, geometry = localization.open_image(
+            source.uri, series=source.series, position=source.position
+        )
+        np.testing.assert_array_equal(data, counts[position])
+        assert geometry["axes"] == "tyx"
+        assert geometry["position"] == position
+
+
 @pytest.mark.parametrize("position", [None, -1, 2])
 def test_ome_tiff_requires_an_unambiguous_valid_position(localization, tiff_positions, position):
     path, *_ = tiff_positions
