@@ -60,6 +60,45 @@ def scene(request):
     )
 
 
+def test_lazy_tiff_positions_fit_the_same_as_eager_volumes(scene, localization, tmp_path):
+    """Exercise candidate grouping, footprint masking, ROI packing, and real GPU fits."""
+    import tifffile
+
+    from localize_psf.workflow import fit_candidates
+
+    image, config, truth = scene
+    planar = config.fit_model == "2d"
+    path = tmp_path / "positions.ome.tif"
+    counts = np.stack([image, image])
+    with tifffile.TiffWriter(path, ome=True) as stored:
+        for _ in range(2):
+            stored.write(
+                counts[:, 0] if planar else counts,
+                photometric="minisblack",
+                metadata={
+                    "axes": "TYX" if planar else "TZYX",
+                    **{
+                        f"PhysicalSize{axis}": size
+                        for axis, size in zip("ZYX", config.voxel_size_zyx_um)
+                    },
+                },
+            )
+    center = (truth[[3, 2, 1]] - config.origin_zyx_um) / config.voxel_size_zyx_um
+    points = np.stack([center, center])
+    times, channels = np.array([0, 1]), np.array([0, 0])
+    eager = fit_candidates(counts[:, None], points, config, timepoints=times, channels=channels)
+    for position in localization.ome_image_positions(str(path)):
+        lazy, geometry = localization.open_image(position.uri, series=position.series)
+        batch, _ = localization._prepare_data(
+            lazy, dict(geometry, batch_axes=True, psf_diagnostics=False)
+        )
+        result = fit_candidates(batch, points, config, timepoints=times, channels=channels)
+        np.testing.assert_array_equal(result["success"], eager["success"])
+        assert result["success"].all()
+        for name in ("fit_params", "roi_bounds_zyx", "covariance"):
+            np.testing.assert_allclose(result[name], eager[name], equal_nan=True)
+
+
 def test_gpu_median_preprocessing_is_spatial_and_reuses_enhancement(scene):
     import cupy as cp
     from cupyx.scipy.ndimage import median_filter
