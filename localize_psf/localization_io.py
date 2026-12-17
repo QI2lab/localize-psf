@@ -216,6 +216,8 @@ class _LazyTiffArray:
         view_axes = []
         view_index = 0
         for value in keys:
+            if isinstance(value, np.integer):
+                value = int(value)
             if value is None:
                 view_axes.append(None)
                 continue
