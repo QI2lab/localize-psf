@@ -94,6 +94,33 @@ def test_ome_tiff_r_axis_positions_preserve_counts(localization, tmp_path):
         np.testing.assert_array_equal(
             np.asarray(batch[0, 0, 0]), counts[position, 0, 1:10, 2:12]
         )
+        for timepoint, channel in np.unique(np.asarray(keys), axis=0):
+            np.testing.assert_array_equal(
+                np.asarray(batch[timepoint, channel]),
+                counts[position, timepoint, None, 1:10, 2:12],
+            )
+
+
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("integer", [int, np.int32, np.int64, np.uint64])
+def test_lazy_tiff_fitting_volume_indices(localization, tiff_positions, position, integer):
+    """Read fitting volumes with scalar index types supplied by candidate grouping."""
+    path, counts, _, _ = tiff_positions
+    data, geometry = localization.open_image(str(path), series=position)
+    batch, keys = localization._prepare_data(
+        data,
+        dict(geometry, batch_axes=True, psf_diagnostics=False, crop_zyx_px=(0, 3, 1, 10, 2, 12)),
+    )
+    for timepoint, channel in keys:
+        np.testing.assert_array_equal(
+            np.asarray(batch[integer(timepoint), integer(channel)]),
+            counts[position][timepoint, channel, :, 1:10, 2:12],
+        )
+    np.testing.assert_array_equal(
+        np.asarray(batch[np.int64(-1), np.int32(-1)]), counts[position][-1, -1, :, 1:10, 2:12]
+    )
+    with pytest.raises(IndexError, match="out of bounds"):
+        batch[integer(batch.shape[0]), integer(0)]
 
 
 @pytest.mark.parametrize("position", [None, -1, 2])
