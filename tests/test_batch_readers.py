@@ -1,5 +1,7 @@
 """Integration of upstream image readers and stored physical coordinate metadata."""
 
+import zlib
+
 import numpy as np
 import pytest
 
@@ -168,7 +170,7 @@ def test_lazy_tiff_reads_only_the_selected_timepoint(localization, tmp_path):
         data, dict(geometry, batch_axes=True, psf_diagnostics=False)
     )
     np.testing.assert_array_equal(np.asarray(batch[0, 0]), counts[0])
-    with pytest.raises(ValueError, match="Error -3|decompress|decode|inflate"):
+    with pytest.raises((ValueError, zlib.error), match="Error -3|decompress|decode|inflate"):
         np.asarray(batch[1, 0])
 
 
