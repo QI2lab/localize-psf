@@ -396,30 +396,46 @@ def test_ome_position_batches_preserve_timepoints_and_world_coordinates(
         paths = [str(source), str(source)]
     settings = config.model_dump(mode="json", exclude={"voxel_size_zyx_um", "origin_zyx_um"})
     settings["batch_axes"] = True
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps(settings))
+    output_root = tmp_path / "batch-output"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "localize_psf.batch",
+            str(source),
+            "--metadata",
+            str(settings_path),
+            "--output-dir",
+            str(output_root),
+            "--all-positions",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout
     for position, path in enumerate(paths):
-        selection = {"series": position} if file_format == "tiff" else {}
-        result = localization.run_localization(path, settings, **selection)
-        assert set(result["candidate_timepoints"]) == {0, 1}
-        assert set(result["candidate_channels"]) == {0}
-        assert result["metadata"]["input_uri"] == path
-        np.testing.assert_allclose(result["metadata"]["origin_zyx_um"], origins[position])
+        output = localization.position_output_dir(output_root, position)
+        assert (output / "centroids.parquet").is_file()
+        rows, metadata = localization.read_localizations(output)
+        assert set(rows.frame) == {0, 1}
+        assert set(rows.channel) == {0}
+        assert metadata["input_uri"] == path
+        np.testing.assert_allclose(metadata["origin_zyx_um"], origins[position])
         for timepoint in (0, 1):
-            selected = (result["candidate_timepoints"] == timepoint) & result["fit_results"][
-                "success"
-            ]
-            centers = result["fit_results"]["fit_params"][selected][:, (3, 2, 1)]
+            selected = (rows.frame == timepoint) & rows.success
+            centers = rows.loc[selected, ["zum", "yum", "xum"]].to_numpy()
             expected = (
                 truth[[3, 2, 1]]
                 + origins[position]
                 - origins[0]
                 + (0, 0, 2 * timepoint * spacing[2])
             )
+            assert len(centers) > 0
             assert np.min(np.linalg.norm(centers - expected, axis=1)) < 0.005
-        output = tmp_path / f"result-{position}"
-        localization.save_localizations(result, output)
-        rows, metadata = localization.read_localizations(output)
-        assert set(rows.frame) == {0, 1}
-        np.testing.assert_allclose(metadata["origin_zyx_um"], origins[position])
     if file_format == "tiff":
         checkpoint = tmp_path / "selected-position"
         localization.run_localization(str(source), config, checkpoint, series=0)

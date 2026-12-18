@@ -266,3 +266,4 @@ jobs:
         run: >-
           uv run --locked --no-sync pytest -q -m example
           tests/test_ufish_inference.py tests/test_gaussian_model_selection.py
+          tests/test_batch_gpu.py

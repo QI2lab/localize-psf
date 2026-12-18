@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from localize_psf.localize import prepare_rois
+from localize_psf.localize import get_coords, prepare_rois
+from localize_psf.processing import data_footprint
 
 pytestmark = [pytest.mark.integration, pytest.mark.cpu, pytest.mark.example]
 
@@ -95,6 +96,14 @@ def test_ome_tiff_r_axis_positions_preserve_counts(localization, tmp_path):
                 np.asarray(batch[timepoint, channel]),
                 counts[position, timepoint, None, 1:10, 2:12],
             )
+        volume = batch[0, 0]
+        coords = get_coords(volume.shape, (1, 1, 1))
+        rois = np.array([[0, 1, 1, 5, 2, 7]])
+        mask = np.ones(volume.shape, dtype=bool)
+        packed, _, sizes = prepare_rois(volume, coords, rois, mask=mask)
+        reference, _, reference_sizes = prepare_rois(np.asarray(volume), coords, rois, mask=mask)
+        np.testing.assert_array_equal(packed, reference)
+        np.testing.assert_array_equal(sizes, reference_sizes)
 
 
 @pytest.mark.parametrize("position", [0, 1])
@@ -118,6 +127,14 @@ def test_lazy_tiff_fitting_volume_indices(localization, tiff_positions, position
     )
     with pytest.raises(IndexError):
         batch[integer(batch.shape[0]), integer(0)]
+    volume = batch[integer(0), integer(0)]
+    coords = get_coords(volume.shape, (1, 1, 1))
+    rois = np.array([[0, 2, 1, 5, 2, 7], [1, 3, 2, 8, 1, 9]])
+    mask = data_footprint(np.asarray(volume))
+    packed, _, sizes = prepare_rois(volume, coords, rois, mask=mask)
+    reference, _, reference_sizes = prepare_rois(np.asarray(volume), coords, rois, mask=mask)
+    np.testing.assert_array_equal(packed, reference)
+    np.testing.assert_array_equal(sizes, reference_sizes)
 
 
 @pytest.mark.parametrize("position", [None, -1, 2])
