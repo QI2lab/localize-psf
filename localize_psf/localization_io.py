@@ -173,111 +173,23 @@ class ImagePosition:
     position: int | None = None
 
 
-class _LazyTiffArray:
-    """Apply basic NumPy indexing and transpose lazily to a Zarr-backed TIFF."""
+def _tiff_tensorstore(array: Any) -> TensorStore:
+    """Expose tifffile's Zarr chunks through TensorStore's native indexing API."""
+    import tensorstore as ts
 
-    def __init__(
-        self,
-        array: Any,
-        base_indices: tuple[int | slice, ...] | None = None,
-        view_axes: tuple[int | None, ...] | None = None,
+    def read_chunk(
+        domain: ts.IndexDomain,
+        chunk: np.ndarray,
+        parameters: ts.VirtualChunkedReadParameters,
     ) -> None:
-        self.array = array
-        self.base_indices = base_indices or (slice(None),) * array.ndim
-        self.view_axes = view_axes or tuple(range(array.ndim))
-        shape = []
-        for axis in self.view_axes:
-            if axis is None:
-                shape.append(1)
-            else:
-                selection = self.base_indices[axis]
-                if isinstance(selection, slice):
-                    shape.append(len(range(*selection.indices(array.shape[axis]))))
-        self.shape = tuple(shape)
-        self.ndim = len(shape)
-        self.size = int(np.prod(shape))
-        self.dtype = array.dtype
+        chunk[...] = array[domain.index_exp]
 
-    def __getitem__(self, key: Any) -> _LazyTiffArray:
-        keys = key if isinstance(key, tuple) else (key,)
-        ellipses = [index for index, value in enumerate(keys) if value is Ellipsis]
-        if len(ellipses) > 1:
-            raise IndexError("An index can only have a single ellipsis")
-        consumed = sum(value is not None and value is not Ellipsis for value in keys)
-        if ellipses:
-            index = ellipses[0]
-            keys = keys[:index] + (slice(None),) * (self.ndim - consumed) + keys[index + 1 :]
-        else:
-            keys += (slice(None),) * (self.ndim - consumed)
-        if sum(value is not None for value in keys) != self.ndim:
-            raise IndexError("Too many indices for TIFF array")
-
-        base_indices = list(self.base_indices)
-        view_axes = []
-        view_index = 0
-        for value in keys:
-            if isinstance(value, np.integer):
-                value = int(value)
-            if value is None:
-                view_axes.append(None)
-                continue
-            axis = self.view_axes[view_index]
-            view_index += 1
-            if axis is None:
-                if isinstance(value, int):
-                    if value not in (0, -1):
-                        raise IndexError("Index out of bounds for inserted axis")
-                elif isinstance(value, slice) and len(range(*value.indices(1))) == 1:
-                    view_axes.append(None)
-                else:
-                    raise IndexError("Unsupported selection for inserted axis")
-                continue
-
-            parent = base_indices[axis]
-            if isinstance(value, int):
-                start, stop, step = parent.indices(self.array.shape[axis])
-                size = len(range(start, stop, step))
-                selected = value + size if value < 0 else value
-                if not 0 <= selected < size:
-                    raise IndexError("TIFF array index out of bounds")
-                base_indices[axis] = start + selected * step
-                continue
-            if not isinstance(value, slice) or not isinstance(parent, slice):
-                raise IndexError("Only basic integer and slice indexing is supported")
-            start, stop, step = parent.indices(self.array.shape[axis])
-            child_start, child_stop, child_step = value.indices(len(range(start, stop, step)))
-            base_indices[axis] = slice(
-                start + child_start * step,
-                start + child_stop * step,
-                step * child_step,
-            )
-            view_axes.append(axis)
-        return _LazyTiffArray(self.array, tuple(base_indices), tuple(view_axes))
-
-    def transpose(self, axes: tuple[int, ...] | None = None) -> _LazyTiffArray:
-        if axes is None:
-            axes = tuple(reversed(range(self.ndim)))
-        axes = tuple(axis % self.ndim for axis in axes)
-        if sorted(axes) != list(range(self.ndim)):
-            raise ValueError("Transpose axes must be a permutation")
-        return _LazyTiffArray(
-            self.array,
-            self.base_indices,
-            tuple(self.view_axes[index] for index in axes),
-        )
-
-    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
-        result = np.asarray(self.array[self.base_indices], dtype=dtype)
-        source_axes = [
-            index for index, selection in enumerate(self.base_indices) if not isinstance(selection, int)
-        ]
-        permutation = [source_axes.index(axis) for axis in self.view_axes if axis is not None]
-        if permutation != list(range(len(permutation))):
-            result = result.transpose(permutation)
-        for index, axis in enumerate(self.view_axes):
-            if axis is None:
-                result = np.expand_dims(result, axis=index)
-        return result.copy() if copy else result
+    return ts.virtual_chunked(
+        read_chunk,
+        dtype=array.dtype,
+        shape=array.shape,
+        chunk_layout=ts.ChunkLayout(read_chunk_shape=array.chunks),
+    )
 
 
 def ome_image_positions(source: str) -> list[ImagePosition]:
@@ -328,9 +240,9 @@ def open_image(
 
     Returns
     -------
-    data : tensorstore.TensorStore, zarr.Array, or numpy.ndarray
+    data : tensorstore.TensorStore
         OME-Zarr remains a lazy yaozarrs/TensorStore view with no pixel reads.
-        OME-TIFF remains a lazy tifffile/Zarr view; only requested slices decode.
+        OME-TIFF uses a TensorStore view over tifffile storage; only selected chunks decode.
     metadata : dict
         Axes, ZYX calibration in µm, source metadata and stored channel names.
 
@@ -365,7 +277,7 @@ def open_ome_tiff(
 ) -> tuple[list[Any], dict[str, Any]]:
     """Read one OME-TIFF position and its stored calibration with tifffile.
 
-    Return lazy Zarr arrays from highest resolution to lowest. Read only the
+    Return lazy TensorStore arrays from highest resolution to lowest. Read only the
     highest resolution by default. Position selection remains lazy, and axes
     contain the selected image dimensions after removing any leading P/R index.
     Present physical size tags identify the spatial axes with stored calibration.
@@ -400,16 +312,12 @@ def open_ome_tiff(
         image_elements = [child for child in ome_element if child.tag.endswith("Image")]
         image_index = position if r_axis and len(image_elements) == selected.shape[0] else index
         image_element = image_elements[image_index]
-        pixels_element = next(
-            child for child in image_element if child.tag.endswith("Pixels")
-        )
+        pixels_element = next(child for child in image_element if child.tag.endswith("Pixels"))
         pixels = dict(pixels_element.attrib)
         channel_metadata = [
             dict(child.attrib) for child in pixels_element if child.tag.endswith("Channel")
         ]
-        planes = [
-            dict(child.attrib) for child in pixels_element if child.tag.endswith("Plane")
-        ]
+        planes = [dict(child.attrib) for child in pixels_element if child.tag.endswith("Plane")]
         spacing = np.array(
             [
                 float(pixels.get("PhysicalSize" + a, 1))
@@ -467,12 +375,14 @@ def open_ome_tiff(
         store = zarr.open(stored.series[index].aszarr(), mode="r")
         if isinstance(store, zarr.Group):
             arrays = [store[key] for key in store.array_keys()]
-            data = [next(array for array in arrays if array.shape == level.shape) for level in levels]
+            data = [
+                next(array for array in arrays if array.shape == level.shape) for level in levels
+            ]
         else:
             data = [store]
         if not pyramid:
             data = data[:1]
-        data = [_LazyTiffArray(level) for level in data]
+        data = [_tiff_tensorstore(level) for level in data]
         if position is not None:
             metadata["position"] = position
             data = [level[position] for level in data]
