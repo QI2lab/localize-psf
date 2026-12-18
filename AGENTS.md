@@ -1,5 +1,7 @@
 # Repository rules
 
+- Never use Dask in this repository. Use TensorStore for lazy array access.
+
 - Install and select backends automatically based on available hardware; use
   CUDA acceleration when available and CPU otherwise. Keep backend setup and
   selection out of user-facing instructions and controls.
