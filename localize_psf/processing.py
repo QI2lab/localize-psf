@@ -481,6 +481,7 @@ def fit_spots(
     that plane's physical Z and sz to 1 µm. Symmetric 2D fits a shared sxy;
     asymmetric 2D fits independent sx and sy using the shared sxy policy.
     Host/lazy ROI reads feed CUDA fits without copying the full image to the GPU.
+    The selected ZYX volume is read once on the host for its footprint and ROI packing.
 
     ``cancelled`` is an optional Event checked between batches; cancellation
     raises CancelledError. ``progress`` optionally receives each batch's status
@@ -533,7 +534,8 @@ def fit_spots(
         if image.shape[0] != 1:
             raise ValueError("2D fitting requires a single XY plane")
         roi_size[0] = 1
-    footprint = data_footprint(np.asarray(image))
+    image = np.asarray(image)
+    footprint = data_footprint(image)
     coords = get_coords(image.shape, spacing, origin=origin)
     centers = np.asarray(origin) + points * spacing
     rois = get_centered_rois(np.rint(points).astype(int), roi_size, [0, 0, 0], image.shape)

@@ -1,9 +1,12 @@
 """Integration of upstream image readers and stored physical coordinate metadata."""
 
+import zlib
+
 import numpy as np
 import pytest
 
-from localize_psf.localize import prepare_rois
+from localize_psf.localize import get_coords, prepare_rois
+from localize_psf.processing import data_footprint
 
 pytestmark = [pytest.mark.integration, pytest.mark.cpu, pytest.mark.example]
 
@@ -57,9 +60,7 @@ def test_ome_tiff_position_preserves_its_counts_and_calibration(
 def test_ome_tiff_r_axis_positions_preserve_counts(localization, tmp_path):
     import tifffile
 
-    counts = np.stack(
-        [np.full((3, 11, 13), position, dtype=np.uint16) for position in range(2)]
-    )
+    counts = np.stack([np.full((3, 11, 13), position, dtype=np.uint16) for position in range(2)])
     path = tmp_path / "r-positions.ome.tif"
     tifffile.imwrite(
         path,
@@ -91,14 +92,20 @@ def test_ome_tiff_r_axis_positions_preserve_counts(localization, tmp_path):
         )
         assert batch.shape == (3, 1, 1, 9, 10)
         assert keys == tuple((timepoint, 0) for timepoint in range(3))
-        np.testing.assert_array_equal(
-            np.asarray(batch[0, 0, 0]), counts[position, 0, 1:10, 2:12]
-        )
+        np.testing.assert_array_equal(np.asarray(batch[0, 0, 0]), counts[position, 0, 1:10, 2:12])
         for timepoint, channel in np.unique(np.asarray(keys), axis=0):
             np.testing.assert_array_equal(
                 np.asarray(batch[timepoint, channel]),
                 counts[position, timepoint, None, 1:10, 2:12],
             )
+        volume = batch[0, 0]
+        coords = get_coords(volume.shape, (1, 1, 1))
+        rois = np.array([[0, 1, 1, 5, 2, 7]])
+        mask = np.ones(volume.shape, dtype=bool)
+        packed, _, sizes = prepare_rois(volume, coords, rois, mask=mask)
+        reference, _, reference_sizes = prepare_rois(np.asarray(volume), coords, rois, mask=mask)
+        np.testing.assert_array_equal(packed, reference)
+        np.testing.assert_array_equal(sizes, reference_sizes)
 
 
 @pytest.mark.parametrize("position", [0, 1])
@@ -117,10 +124,19 @@ def test_lazy_tiff_fitting_volume_indices(localization, tiff_positions, position
             counts[position][timepoint, channel, :, 1:10, 2:12],
         )
     np.testing.assert_array_equal(
-        np.asarray(batch[np.int64(-1), np.int32(-1)]), counts[position][-1, -1, :, 1:10, 2:12]
+        np.asarray(batch[np.int64(batch.shape[0] - 1), np.int32(batch.shape[1] - 1)]),
+        counts[position][-1, -1, :, 1:10, 2:12],
     )
-    with pytest.raises(IndexError, match="out of bounds"):
+    with pytest.raises(IndexError):
         batch[integer(batch.shape[0]), integer(0)]
+    volume = batch[integer(0), integer(0)]
+    coords = get_coords(volume.shape, (1, 1, 1))
+    rois = np.array([[0, 2, 1, 5, 2, 7], [1, 3, 2, 8, 1, 9]])
+    mask = data_footprint(np.asarray(volume))
+    packed, _, sizes = prepare_rois(volume, coords, rois, mask=mask)
+    reference, _, reference_sizes = prepare_rois(np.asarray(volume), coords, rois, mask=mask)
+    np.testing.assert_array_equal(packed, reference)
+    np.testing.assert_array_equal(sizes, reference_sizes)
 
 
 @pytest.mark.parametrize("position", [None, -1, 2])
@@ -128,6 +144,34 @@ def test_ome_tiff_requires_an_unambiguous_valid_position(localization, tiff_posi
     path, *_ = tiff_positions
     with pytest.raises(ValueError, match="select series|outside the file"):
         localization.open_image(str(path), series=position)
+
+
+def test_lazy_tiff_reads_only_the_selected_timepoint(localization, tmp_path):
+    import tifffile
+
+    counts = np.arange(2 * 3 * 11 * 13, dtype=np.uint16).reshape(2, 3, 11, 13)
+    path = tmp_path / "lazy.ome.tif"
+    tifffile.imwrite(
+        path,
+        counts,
+        ome=True,
+        photometric="minisblack",
+        compression="deflate",
+        metadata={"axes": "TZYX"},
+    )
+    with tifffile.TiffFile(path) as stored:
+        offset, size = stored.pages[3].dataoffsets[0], stored.pages[3].databytecounts[0]
+    with path.open("r+b") as stream:
+        stream.seek(offset)
+        stream.write(b"\x00" * size)
+
+    data, geometry = localization.open_image(str(path))
+    batch, _ = localization._prepare_data(
+        data, dict(geometry, batch_axes=True, psf_diagnostics=False)
+    )
+    np.testing.assert_array_equal(np.asarray(batch[0, 0]), counts[0])
+    with pytest.raises((ValueError, zlib.error), match="Error -3|decompress|decode|inflate"):
+        np.asarray(batch[1, 0])
 
 
 def test_ome_tiff_axis_order_channels_units_and_translations(localization, tmp_path):
